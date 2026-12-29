@@ -1,0 +1,11 @@
+.blood/
+*.exe
+*.dll
+*.pdb
+*.lib
+*.exp
+*.o
+*.obj
+/pdf2excel
+/pdf2excel-bin
+*.xlsx

@@ -1,0 +1,288 @@
+namespace pdf2excel
+
+/// 计算选中的页索引（0 起始）。若 spec 为空，返回全部页。
+fn pdfinfo_page_count(pdf_path: str, password: str) -> Option<u64> needs { std.sys.Process } {
+    let args: Vec<str> = Vec.new<str>()
+    args.push("pdfinfo")
+    if !password.is_empty() {
+        args.push("-upw")
+        args.push(password.clone())
+    }
+    args.push(pdf_path.clone())
+    let cmd = std.sys.argv_command(args)
+    let res: Result<std.sys.Output, std.sys.IoError> = try std.sys.Process.run_status(cmd)
+    let out = match res { .Ok(o) => o, .Err(_) => return Option.None }
+    if out.status is .Code { code } { if code != 0u8 { return Option.None } } else { return Option.None }
+    for line in out.stdout.lines() {
+        if line.starts_with("Pages:") {
+            let n = std.num.parse_u64(std.text.trim_view(line[6..line.len()])) ?? 0u64
+            if n > 0 { return Option.Some(n) }
+        }
+    }
+    Option.None
+}
+
+fn resolve_page_indices(data: [u8], cfg: Config) -> Vec<u64> needs { std.sys.Process } fails { AppError } {
+    let res: Result<Vec<u64>, AppError> = try select_page_indices(data, cfg.pages_spec)
+    match res {
+        .Ok(v) => v,
+        .Err(e) => {
+            if pdfinfo_page_count(cfg.input, cfg.password) is .Some(total) {
+                if cfg.pages_spec.trim().is_empty() {
+                    let all: Vec<u64> = Vec.with_capacity(total)
+                    for i in 0..total { all.push(i) }
+                    return all
+                }
+                let r2: Result<Vec<u64>, pdf.Error> = try pdf.parse_page_spec(cfg.pages_spec.trim(), total)
+                return match r2 { .Ok(v) => v, .Err(_) => fail e }
+            }
+            fail e
+        },
+    }
+}
+
+fn select_page_indices(data: [u8], pages_spec: str) -> Vec<u64> fails { AppError } {
+    let total: u64 = try {
+        let d = pdf.parse_doc(data)?
+        pdf.quick_page_count(data, mut d)?
+    } catch {
+        _ => fail AppError.Pdf { path: "", msg: "PDF 结构解析失败（文件损坏或已加密不支持）" }
+    }
+    if total == 0 {
+        fail AppError.Pdf { path: "", msg: "PDF 页数为 0" }
+    }
+    if pages_spec.trim().is_empty() {
+        let all: Vec<u64> = Vec.with_capacity(total)
+        for i in 0..total {
+            all.push(i)
+        }
+        return all
+    }
+    try {
+        pdf.parse_page_spec(pages_spec.trim(), total)?
+    } catch {
+        _ => fail AppError.Usage { msg: "页码范围 '${pages_spec}' 无效（应为如 1-3,5 的形式且不超过 ${total} 页）" }
+    }
+}
+
+/// 纯 Blood 引擎（不依赖外部进程）：对简单单字节字体直接抽文本行。
+fn try_pure_blood_pages(data: [u8], indices: [u64]) -> Result<Vec<str>, AppError> {
+    try {
+        let doc = pdf.parse_doc(data)?
+        let pages = pdf.collect_pages(data, mut doc)?
+        let out: Vec<str> = Vec.new<str>()
+        for idx in indices {
+            if idx >= pages.len() { continue }
+            let one: [pdf.PageInfo] = [pages[idx]]
+            let text = std.bytes.Bytes.new()
+            pdf.extract_all_text(data, mut doc, one, mut text)?
+            let s = text.into_str_lossy()
+            let cleaned = std.text.replace(s, "\x0c", "\n")
+            while cleaned.ends_with("\n\n") {
+                cleaned = std.text.trim_end_view(cleaned).to_owned()
+            }
+            out.push(cleaned)
+        }
+        .Ok(out)
+    } catch {
+        _ => .Err(AppError.Pdf { path: "", msg: "pure-blood text unsupported" })
+    }
+}
+
+fn run_pdftotext(pdf_path: str, password: str, extra_args: [str]) -> Result<str, AppError> needs { std.sys.Process } {
+    let args: Vec<str> = Vec.new<str>()
+    args.push("pdftotext")
+    args.push("-enc")
+    args.push("UTF-8")
+    if !password.is_empty() {
+        args.push("-upw")
+        args.push(password.clone())
+    }
+    for a in extra_args {
+        args.push(a.clone())
+    }
+    args.push(pdf_path.clone())
+    args.push("-")
+    let cmd = std.sys.argv_command(args)
+    cmd.stdout = std.sys.Stream.Capture
+    cmd.stderr = std.sys.Stream.Capture
+    let out = try std.sys.Process.run_status(cmd)
+    let output = match out {
+        .Ok(v) => v,
+        .Err(_) => {
+            return .Err(AppError.MissingTool {
+                tool: "pdftotext",
+                hint: "请安装 Poppler（macOS: brew install poppler；Ubuntu/Debian: sudo apt install poppler-utils）",
+            })
+        },
+    }
+    let ok = match output.status {
+        .Code { code } => code == 0,
+        _ => false,
+    }
+    if !ok {
+        let detail = std.text.trim_view(output.stderr)
+        return .Err(AppError.Pdf { path: pdf_path.clone(), msg: if detail.is_empty() { "pdftotext 退出码非 0（密码错误或文档损坏）" } else { std.text.trim_view(output.stderr).to_owned() } })
+    }
+    .Ok(output.stdout)
+}
+
+fn pdftotext_available() -> bool needs { std.sys.Process } {
+    let c = std.sys.command("pdftotext")
+    std.sys.arg(mut c, "-v")
+    let res: Result<std.sys.Output, std.sys.IoError> = try std.sys.Process.run_status(c)
+    match res {
+        .Ok(o) => match o.status { .Code { code } => code == 0, _ => false },
+        .Err(_) => false,
+    }
+}
+
+fn split_form_feed(text: str) -> Vec<str> {
+    let src = std.bytes.of_str(text)
+    let out: Vec<str> = Vec.new<str>()
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < src.len() {
+        if src[i] == 12u8 {
+            out.push(std.text.from_utf8_lossy(src[start..i]))
+            start = i + 1
+        }
+        i += 1
+    }
+    if start < src.len() {
+        out.push(std.text.from_utf8_lossy(src[start..src.len()]))
+    }
+    out
+}
+
+fn format_u64(x: u64) -> str {
+    "${x}"
+}
+
+fn page_lines_from_text(text: str) -> Vec<Vec<str>> {
+    let src = std.bytes.of_str(text)
+    let rows: Vec<Vec<str>> = Vec.new<Vec<str>>()
+    let at: u64 = 0
+    while at < src.len() {
+        let start = at
+        let end = std.bytes.next_line(src, mut at)
+        let s = std.text.trim_view(std.text.from_utf8_lossy(src[start..end])).to_owned()
+        if !s.is_empty() {
+            rows.push([s])
+        }
+    }
+    rows
+}
+
+fn build_text_sheets(texts: [str], indices: [u64]) -> Vec<Sheet> {
+    let sheets: Vec<Sheet> = Vec.new<Sheet>()
+    for k in 0..texts.len() {
+        let t = texts[k]
+        let pno = if k < indices.len() { indices[k] + 1 } else { k + 1 }
+        sheets.push(Sheet { name: "Page_${pno}", rows: plain_text_to_rows(t) })
+    }
+    sheets
+}
+
+fn extract_pdftotext_ranges(cfg: Config, indices: [u64], flag: str) -> Vec<Sheet> needs { std.sys.Process } fails { AppError } {
+    let sheets: Vec<Sheet> = Vec.new<Sheet>()
+    let n = indices.len()
+    let i: u64 = 0
+    while i < n {
+        let first = indices[i]
+        let j: u64 = i
+        while j + 1 < n && indices[j + 1] == indices[j] + 1 {
+            j += 1
+        }
+        let last = indices[j]
+        let f_str = format_u64(first + 1)
+        let l_str = format_u64(last + 1)
+        let extra: [str] = [flag.clone(), "-f", f_str, "-l", l_str]
+        let text = run_pdftotext(cfg.input, cfg.password, extra)?
+        let pages_txt = split_form_feed(text)
+        for offset in 0..(last - first + 1) {
+            let pno = first + offset + 1
+            let txt = if offset < pages_txt.len() { pages_txt[offset] } else { "" }
+            let rows = if flag == "-raw" {
+                plain_text_to_rows(txt)
+            } else {
+                let lay = layout_text_to_rows(txt, 2)
+                if lay.is_empty() { plain_text_to_rows(txt) } else { lay }
+            }
+            sheets.push(Sheet { name: "Page_${pno}", rows: rows })
+        }
+        i = j + 1
+    }
+    sheets
+}
+
+fn extract_tsv_sheets(cfg: Config, indices: [u64]) -> Vec<Sheet> needs { std.sys.Process } fails { AppError } {
+    let sheets: Vec<Sheet> = Vec.new<Sheet>()
+    // 对连续区间批量提取 TSV，再按 tsv 内的 page_num（相对原文件页码）归类
+    let n = indices.len()
+    let i: u64 = 0
+    while i < n {
+        let first = indices[i]
+        let j: u64 = i
+        while j + 1 < n && indices[j + 1] == indices[j] + 1 {
+            j += 1
+        }
+        let last = indices[j]
+        let extra: [str] = ["-tsv", "-f", format_u64(first + 1), "-l", format_u64(last + 1)]
+        let tsv = run_pdftotext(cfg.input, cfg.password, extra)?
+        let words = parse_tsv_words(tsv)
+        for idx in first..=last {
+            let page_no = idx + 1u64
+            let ws = words.filter { w => w.page == page_no }
+            let rows = words_to_table(ws.view_of())
+            sheets.push(Sheet { name: "Page_${page_no}", rows: rows })
+        }
+        i = j + 1
+    }
+    sheets
+}
+
+/// 提取主入口：返回工作表列表（每页一个工作表）。
+/// 策略：
+/// - `Auto`：有 pdftotext 时优先 `-layout` 以获得表格行列；没有 pdftotext 时回退纯 Blood `pdf` 包引擎。
+/// - `Layout` / `Tsv`：使用 pdftotext 对应模式。
+/// - `Raw`：优先 pdftotext `-raw`，缺失时回退纯 Blood 引擎。
+pub fn extract_sheets(data: [u8], cfg: Config) -> Vec<Sheet> needs { std.sys.Process } fails { AppError } {
+    let indices = resolve_page_indices(data, cfg)?
+    match cfg.mode {
+        .Tsv => extract_tsv_sheets(cfg, indices.view_of())?,
+        .Layout => extract_pdftotext_ranges(cfg, indices.view_of(), "-layout")?,
+        .Pure => {
+            let texts = try_pure_blood_pages(data, indices.view_of()) catch {
+                e => fail AppError.Pdf {
+                    path: cfg.input.clone(),
+                    msg: "纯 Blood 引擎不支持该 PDF 的字体编码（如 CID/Type0/CJK 或 ToUnicode 字体）。请改用默认 auto 模式（走 pdftotext 坐标提取）",
+                }
+            }
+            build_text_sheets(texts.view_of(), indices.view_of())
+        },
+        .Raw => {
+            if pdftotext_available() {
+                extract_pdftotext_ranges(cfg, indices.view_of(), "-raw")?
+            } else {
+                match try_pure_blood_pages(data, indices.view_of()) {
+                    .Ok(texts) => build_text_sheets(texts.view_of(), indices.view_of()),
+                    .Err(_) => fail AppError.Pdf { path: cfg.input.clone(), msg: "纯 Blood 引擎无法解析该 PDF 字体编码，且本机未安装 pdftotext" },
+                }
+            }
+        },
+        .Auto => {
+            if pdftotext_available() {
+                extract_tsv_sheets(cfg, indices.view_of())?
+            } else {
+                match try_pure_blood_pages(data, indices.view_of()) {
+                    .Ok(texts) => build_text_sheets(texts.view_of(), indices.view_of()),
+                    .Err(_) => fail AppError.MissingTool {
+                        tool: "pdftotext",
+                        hint: "当前 PDF 含 CJK/复杂字体，需安装 Poppler（macOS: brew install poppler；Ubuntu: apt install poppler-utils）",
+                    },
+                }
+            }
+        },
+    }
+}

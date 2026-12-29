@@ -1,0 +1,60 @@
+namespace pdf2excel
+
+priv fn trailing_trimmed_len(row: [str]) -> u64 {
+    let n = row.len()
+    while n > 1 && row[n - 1].is_empty() {
+        n -= 1
+    }
+    if n == 0 { return 1 }
+    n
+}
+
+priv fn csv_escape_into(s: str, mut out: std.bytes.Bytes) {
+    let needs_quote = s.contains(",") || s.contains("\"") || s.contains("\n") || s.contains("\r")
+    if !needs_quote {
+        out.push_str(s)
+        return
+    }
+    out.push_byte(34u8)
+    let b = std.bytes.of_str(s)
+    for byte in b {
+        if byte == 34u8 {
+            out.push_byte(34u8)
+            out.push_byte(34u8)
+        } else {
+            out.push_byte(byte)
+        }
+    }
+    out.push_byte(34u8)
+}
+
+/// 将多个工作表合并为单个 CSV（多页时默认在每页之间插入一行 `# Sheet: <name>` 标记？默认关闭，
+/// 保持纯表格数据；可通过 --sheet-separator 开启）。
+pub fn write_csv_bytes(sheets: [Sheet], cfg: Config, page_headers: bool) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    if cfg.bom {
+        out.push_byte(0xEFu8)
+        out.push_byte(0xBBu8)
+        out.push_byte(0xBFu8)
+    }
+    for si in 0..sheets.len() {
+        let s = sheets[si]
+        if page_headers && sheets.len() > 1 {
+            out.push_str("# ")
+            out.push_str(s.name)
+            out.push_byte(10u8)
+        }
+        for row in s.rows {
+            let row_end = trailing_trimmed_len(row)
+            for ci in 0..row_end {
+                if ci > 0 { out.push_byte(44u8) }
+                csv_escape_into(row[ci], mut out)
+            }
+            out.push_byte(10u8)
+        }
+        if page_headers && si + 1 < sheets.len() {
+            out.push_byte(10u8)
+        }
+    }
+    out.into_vec()
+}
