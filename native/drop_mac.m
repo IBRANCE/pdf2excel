@@ -1,4 +1,4 @@
-// 窗口内 PDF 拖放桥接：为 Blood 原生 Metal 视图（UiMetalView）注册 NSDraggingDestination。
+// 窗口内多格式文档拖放桥接：为 Blood 原生 Metal 视图（UiMetalView）注册 NSDraggingDestination。
 // 不覆盖任何鼠标、键盘或 IME 处理；接收到的 PDF 路径写入共享收件箱，由 Blood GUI 轮询加入队列。
 #import <Cocoa/Cocoa.h>
 #import <objc/runtime.h>
@@ -26,7 +26,13 @@ static BOOL is_pdf_or_dir(NSString *p) {
     struct stat st;
     if (stat(p.fileSystemRepresentation, &st) != 0) return NO;
     if (S_ISDIR(st.st_mode)) return YES;
-    return [[p.pathExtension lowercaseString] isEqualToString:@"pdf"];
+    NSString *ext = [p.pathExtension lowercaseString];
+    static NSSet *supported = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        supported = [NSSet setWithArray:@[@"pdf", @"docx", @"xlsx", @"csv", @"tsv", @"json", @"md", @"markdown", @"txt"]];
+    });
+    return [supported containsObject:ext];
 }
 
 static NSArray<NSString *> *filtered_urls(id<NSDraggingInfo> sender) {

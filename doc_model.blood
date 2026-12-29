@@ -1,0 +1,481 @@
+namespace pdf2excel
+
+/// 统一文档块类型（用于 DOCX / Markdown / TXT / PDF / 表格格式之间的通用转换）。
+@derive(Copy, Eq, Show)
+pub enum BlockKind {
+    Para
+    Heading1
+    Heading2
+    Heading3
+    Bullet
+    Table
+}
+
+/// 一个文档块：段落/标题/列表项存 text；表格存 table（二维字符串矩阵）。
+pub struct Block {
+    pub kind: BlockKind,
+    pub text: str = "",
+    pub table: Vec<Vec<str>> = [],
+}
+
+/// 通用文档模型：标题 + 有序块列表（段落、标题、表格混排）。
+pub struct DocModel {
+    pub title: str = "",
+    pub blocks: Vec<Block> = [],
+}
+
+pub fn model_push_text(mut m: DocModel, kind: BlockKind, text: str) {
+    let t = text.trim()
+    if t.is_empty() { return }
+    m.blocks.push(Block { kind: kind, text: t, table: [] })
+}
+
+pub fn model_push_table(mut m: DocModel, rows: Vec<Vec<str>>) {
+    if rows.is_empty() { return }
+    m.blocks.push(Block { kind: .Table, text: "", table: rows.clone() })
+}
+
+/// 把表格型数据（Sheet 列表）转为文档模型：每个 Sheet 作为一个表格块（可选带 Sheet 名小标题）。
+pub fn model_from_sheets(sheets: [Sheet], include_sheet_names: bool) -> DocModel {
+    let m = DocModel {}
+    for s in sheets {
+        if s.rows.is_empty() { continue }
+        if include_sheet_names {
+            model_push_text(mut m, .Heading2, s.name.clone())
+        }
+        model_push_table(mut m, s.rows.clone())
+    }
+    m
+}
+
+/// 把文档模型转成工作表列表（用于导出 Excel / CSV）。
+/// 含表格块时：每个表格块生成一个工作表；纯段落文档：把每行文本作为一行一列的工作表数据。
+pub fn model_to_sheets(m: DocModel) -> Vec<Sheet> {
+    let out: Vec<Sheet> = Vec.new<Sheet>()
+    let para_rows: Vec<Vec<str>> = Vec.new<Vec<str>>()
+    for b in m.blocks {
+        if b.kind is .Table {
+            let name = "Table_${out.len() + 1}"
+            out.push(Sheet { name: name, rows: b.table.clone() })
+        } else {
+            para_rows.push([b.text.clone()])
+        }
+    }
+    if out.is_empty() {
+        out.push(Sheet { name: "Sheet1", rows: para_rows })
+    } else if !para_rows.is_empty() {
+        out.push(Sheet { name: "Text", rows: para_rows })
+    }
+    out
+}
+
+fn push_md_row(r: [str], ncols: u64, mut out: std.bytes.Bytes) {
+    out.push_byte(124u8)
+    for ci in 0..ncols {
+        out.push_byte(32u8)
+        if ci < r.len() { out.push_str(escape_md_cell(r[ci])) }
+        out.push_str(" |")
+    }
+    out.push_byte(10u8)
+}
+
+fn escape_md_cell(s: str) -> str {
+    std.text.replace(s, "|", "\\|")
+}
+
+/// 输出 Markdown（标题、列表、GFM 表格）。
+pub fn model_to_markdown(m: DocModel) -> str {
+    let out = std.bytes.Bytes.new()
+    if !m.title.is_empty() {
+        out.push_str("# ")
+        out.push_str(m.title)
+        out.push_str("\n\n")
+    }
+    for b in m.blocks {
+        match b.kind {
+            .Heading1 => { out.push_str("# "); out.push_str(b.text); out.push_str("\n\n") },
+            .Heading2 => { out.push_str("## "); out.push_str(b.text); out.push_str("\n\n") },
+            .Heading3 => { out.push_str("### "); out.push_str(b.text); out.push_str("\n\n") },
+            .Bullet => { out.push_str("- "); out.push_str(b.text); out.push_byte(10u8) },
+            .Para => { out.push_str(b.text); out.push_str("\n\n") },
+            .Table => {
+                let rows = b.table.view_of()
+                if rows.is_empty() { continue }
+                let ncols = 1u64
+                for r in rows { ncols = std.num.max(ncols, r.len()) }
+                push_md_row(rows[0], ncols, mut out)
+                out.push_byte(124u8)
+                for ci in 0..ncols {
+                    out.push_str(" --- |")
+                }
+                out.push_byte(10u8)
+                for ri in 1..rows.len() { push_md_row(rows[ri], ncols, mut out) }
+                out.push_byte(10u8)
+            },
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// 输出纯文本（表格列之间用制表符分隔，便于粘贴到 Excel）。
+pub fn model_to_plain_text(m: DocModel) -> str {
+    let out = std.bytes.Bytes.new()
+    if !m.title.is_empty() {
+        out.push_str(m.title)
+        out.push_str("\n\n")
+    }
+    for b in m.blocks {
+        match b.kind {
+            .Table => {
+                for r in b.table {
+                    for ci in 0..r.len() {
+                        if ci > 0 { out.push_byte(9u8) }
+                        out.push_str(r[ci].clone())
+                    }
+                    out.push_byte(10u8)
+                }
+                out.push_byte(10u8)
+            },
+            .Bullet => { out.push_str("• "); out.push_str(b.text); out.push_byte(10u8) },
+            _ => { out.push_str(b.text); out.push_str("\n\n") },
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// 输出 JSON：包含非空标题与 blocks 数组（段落为 {type, text}，表格为 {type:"table", rows:[...]}）。
+pub fn model_to_json_str(m: DocModel) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\n  \"title\": ")
+    std.json.push_str_with(mut out, m.title, std.json.PutStrOptions {})
+    out.push_str(",\n  \"blocks\": [\n")
+    let first_b = true
+    for b in m.blocks {
+        if !first_b { out.push_str(",\n") }
+        first_b = false
+        out.push_str("    {\"type\": ")
+        let type_name: str = match b.kind {
+            .Heading1 => "h1",
+            .Heading2 => "h2",
+            .Heading3 => "h3",
+            .Bullet => "bullet",
+            .Table => "table",
+            .Para => "paragraph",
+        }
+        std.json.push_str_with(mut out, type_name, std.json.PutStrOptions {})
+        if b.kind is .Table {
+            out.push_str(", \"rows\": [")
+            for ri in 0..b.table.len() {
+                let r = b.table[ri]
+                if ri > 0 { out.push_str(", ") }
+                out.push_byte(91u8)
+                for ci in 0..r.len() {
+                    if ci > 0 { out.push_str(", ") }
+                    std.json.push_str_with(mut out, r[ci], std.json.PutStrOptions {})
+                }
+                out.push_byte(93u8)
+            }
+            out.push_str("]}")
+        } else {
+            out.push_str(", \"text\": ")
+            std.json.push_str_with(mut out, b.text, std.json.PutStrOptions {})
+            out.push_byte(125u8)
+        }
+    }
+    out.push_str("\n  ]\n}\n")
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+// ==================== 纯 Blood JSON 解析（用于 JSON → 表格/文档转换） ====================
+
+enum JVal {
+    JNull,
+    JBool(bool),
+    JNum(str),
+    JStr(str),
+    JArr(Vec<JVal>),
+    JObj(Vec<(str, JVal)>),
+}
+
+struct JParser {
+    bytes: [u8],
+    pos: u64 = 0u64,
+}
+
+fn jp_skip_ws(mut p: JParser) {
+    while p.pos < p.bytes.len() {
+        let b = p.bytes[p.pos]
+        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 { p.pos += 1 } else { break }
+    }
+}
+
+fn jp_hex(b: u8) -> u64 {
+    if b >= 48u8 && b <= 57u8 { return (b - 48u8).to_u64() }
+    if b >= 97u8 && b <= 102u8 { return (b - 97u8 + 10).to_u64() }
+    if b >= 65u8 && b <= 70u8 { return (b - 65u8 + 10).to_u64() }
+    0u64
+}
+
+fn push_utf8_cp(cp: u32, mut out: std.bytes.Bytes) {
+    if cp < 0x80u32 {
+        out.push_byte(cp.to_u8())
+    } else if cp < 0x800u32 {
+        out.push_byte((0xC0u32 | (cp >> 6)) .to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp < 0x10000u32 {
+        out.push_byte((0xE0u32 | (cp >> 12)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else {
+        out.push_byte((0xF0u32 | (cp >> 18)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 12) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    }
+}
+
+fn jp_parse_str(mut p: JParser) -> str fails { AppError } {
+    if p.pos >= p.bytes.len() || p.bytes[p.pos] != 34u8 {
+        fail AppError.Export { msg: "JSON 字符串格式错误" }
+    }
+    p.pos += 1
+    let out = std.bytes.Bytes.new()
+    while p.pos < p.bytes.len() {
+        let b = p.bytes[p.pos]
+        p.pos += 1
+        if b == 34u8 { return std.text.from_utf8_lossy(out.view_of()) }
+        if b == 92u8 {
+            if p.pos >= p.bytes.len() { break }
+            let esc = p.bytes[p.pos]
+            p.pos += 1
+            match esc {
+                34u8 => out.push_byte(34u8),
+                92u8 => out.push_byte(92u8),
+                47u8 => out.push_byte(47u8),
+                98u8 => out.push_byte(8u8),
+                102u8 => out.push_byte(12u8),
+                110u8 => out.push_byte(10u8),
+                114u8 => out.push_byte(13u8),
+                116u8 => out.push_byte(9u8),
+                117u8 => {
+                    if p.pos + 4 <= p.bytes.len() {
+                        let cp = 0u32
+                        for _ in 0..4 {
+                            cp = (cp << 4) | jp_hex(p.bytes[p.pos]).to_u32()
+                            p.pos += 1
+                        }
+                        push_utf8_cp(cp, mut out)
+                    }
+                },
+                _ => out.push_byte(esc),
+            }
+        } else {
+            out.push_byte(b)
+        }
+    }
+    fail AppError.Export { msg: "JSON 字符串未闭合" }
+}
+
+fn jp_parse_val(mut p: JParser, depth: u64) -> JVal fails { AppError } {
+    if depth > 128 { fail AppError.Export { msg: "JSON 嵌套层级过深" } }
+    jp_skip_ws(mut p)
+    if p.pos >= p.bytes.len() { fail AppError.Export { msg: "JSON 意外结束" } }
+    let b = p.bytes[p.pos]
+    if b == 34u8 { return .JStr(jp_parse_str(mut p)?) }
+    if b == 91u8 {
+        p.pos += 1
+        let items: Vec<JVal> = Vec.new<JVal>()
+        loop {
+            jp_skip_ws(mut p)
+            if p.pos < p.bytes.len() && p.bytes[p.pos] == 93u8 { p.pos += 1; break }
+            items.push(jp_parse_val(mut p, depth + 1)?)
+            jp_skip_ws(mut p)
+            if p.pos < p.bytes.len() && p.bytes[p.pos] == 44u8 { p.pos += 1; continue }
+            if p.pos < p.bytes.len() && p.bytes[p.pos] == 93u8 { p.pos += 1; break }
+            fail AppError.Export { msg: "JSON 数组缺少逗号或右括号" }
+        }
+        return .JArr(items)
+    }
+    if b == 123u8 {
+        p.pos += 1
+        let fields: Vec<(str, JVal)> = Vec.new<(str, JVal)>()
+        loop {
+            jp_skip_ws(mut p)
+            if p.pos < p.bytes.len() && p.bytes[p.pos] == 125u8 { p.pos += 1; break }
+            let key = jp_parse_str(mut p)?
+            jp_skip_ws(mut p)
+            if p.pos >= p.bytes.len() || p.bytes[p.pos] != 58u8 { fail AppError.Export { msg: "JSON 对象缺少冒号" } }
+            p.pos += 1
+            let val = jp_parse_val(mut p, depth + 1)?
+            fields.push((key, val))
+            jp_skip_ws(mut p)
+            if p.pos < p.bytes.len() && p.bytes[p.pos] == 44u8 { p.pos += 1; continue }
+            if p.pos < p.bytes.len() && p.bytes[p.pos] == 125u8 { p.pos += 1; break }
+            fail AppError.Export { msg: "JSON 对象缺少逗号或右大括号" }
+        }
+        return .JObj(fields)
+    }
+    // literal or number
+    let start = p.pos
+    while p.pos < p.bytes.len() {
+        let c = p.bytes[p.pos]
+        if c == 44u8 || c == 93u8 || c == 125u8 || c == 32u8 || c == 10u8 || c == 13u8 || c == 9u8 { break }
+        p.pos += 1
+    }
+    let lit = std.text.from_utf8_lossy(p.bytes[start..p.pos])
+    if lit == "null" { return .JNull }
+    if lit == "true" { return .JBool(true) }
+    if lit == "false" { return .JBool(false) }
+    .JNum(lit)
+}
+
+fn jval_to_str(v: JVal) -> str {
+    match v {
+        .JNull => "",
+        .JBool(b) => if b { "true" } else { "false" },
+        .JNum(s) => s.clone(),
+        .JStr(s) => s.clone(),
+        .JArr(items) => {
+            let parts: Vec<str> = Vec.new<str>()
+            for x in items { parts.push(jval_to_str(x)) }
+            std.text.join(parts, ", ")
+        },
+        .JObj(fields) => {
+            let parts: Vec<str> = Vec.new<str>()
+            for kv in fields { parts.push("${kv.0}: ${jval_to_str(kv.1.clone())}") }
+            std.text.join(parts, "; ")
+        },
+    }
+}
+
+/// 将 JSON 文本解析为表格（智能识别对象数组、二维数组、对象内嵌数组或普通键值对）。
+pub fn parse_json_to_sheets(text: str) -> Vec<Sheet> fails { AppError } {
+    let p = JParser { bytes: std.bytes.of_str(text).view_of(), pos: 0u64 }
+    // Trim BOM if present
+    if p.bytes.len() >= 3 && p.bytes[0] == 0xEFu8 && p.bytes[1] == 0xBBu8 && p.bytes[2] == 0xBFu8 {
+        p.pos = 3
+    }
+    let root = jp_parse_val(mut p, 0)?
+
+    // Case 1: array of flat objects -> columns from union of keys
+    if root is .JArr(arr) {
+        let mut_obj_check = true
+        for v in arr { if !(v is .JObj) { mut_obj_check = false } }
+        let is_obj_arr = arr.len() > 0 && mut_obj_check
+        if is_obj_arr {
+            let headers: Vec<str> = Vec.new<str>()
+            for v in arr {
+                match v {
+                    .JObj(fields) => {
+                        for kv in fields {
+                            if !headers.contains(kv.0) { headers.push(kv.0.clone()) }
+                        }
+                    },
+                    _ => {},
+                }
+            }
+            let rows: Vec<Vec<str>> = Vec.new<Vec<str>>()
+            rows.push(headers.clone())
+            for v in arr {
+                match v {
+                    .JObj(fields) => {
+                        let row: Vec<str> = Vec.filled(headers.len(), "")
+                        for ci in 0..headers.len() {
+                            for kv in fields {
+                                if kv.0 == headers[ci] { row[ci] = jval_to_str(kv.1.clone()); break }
+                            }
+                        }
+                        rows.push(row)
+                    },
+                    _ => {},
+                }
+            }
+            return [Sheet { name: "Sheet1", rows: rows }]
+        }
+
+        // Case 2: array of arrays -> matrix
+        let is_2d = arr.len() > 0
+        for v in arr { if !(v is .JArr) { is_2d = false } }
+        if is_2d {
+            let rows: Vec<Vec<str>> = Vec.new<Vec<str>>()
+            for v in arr {
+                match v {
+                    .JArr(items) => {
+                        let row: Vec<str> = Vec.new<str>()
+                        for it in items { row.push(jval_to_str(it)) }
+                        rows.push(row)
+                    },
+                    _ => {},
+                }
+            }
+            return [Sheet { name: "Sheet1", rows: rows }]
+        }
+    }
+
+    // Case 3: object where one or more values are arrays of objects/arrays -> one sheet per array field
+    if root is .JObj(fields) {
+        let out_sheets: Vec<Sheet> = Vec.new<Sheet>()
+        let kv_rows: Vec<Vec<str>> = Vec.new<Vec<str>>()
+        kv_rows.push(["键", "值"])
+        for (k, v) in fields {
+            match v {
+                .JArr(arr) => {
+                    let arr_text = model_arr_to_json_str(arr)
+                    let parsed = parse_json_to_sheets(arr_text)?
+                    for s in parsed { out_sheets.push(Sheet { name: k.clone(), rows: s.rows.clone() }) }
+                },
+                _ => kv_rows.push([k.clone(), jval_to_str(v)]),
+            }
+        }
+        if !out_sheets.is_empty() { return out_sheets }
+        return [Sheet { name: "Sheet1", rows: kv_rows }]
+    }
+
+    // Fallback: single key-value
+    let single: Vec<Vec<str>> = [[ "值" ], [jval_to_str(root)]]
+    [Sheet { name: "Sheet1", rows: single }]
+}
+
+fn model_arr_to_json_str(arr: [JVal]) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(91u8)
+    for i in 0..arr.len() {
+        if i > 0 { out.push_byte(44u8) }
+        write_jval_compact(arr[i], mut out)
+    }
+    out.push_byte(93u8)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+fn write_jval_compact(v: JVal, mut out: std.bytes.Bytes) {
+    match v {
+        .JNull => out.push_str("null"),
+        .JBool(b) => out.push_str(if b { "true" } else { "false" }),
+        .JNum(s) => out.push_str(s),
+        .JStr(s) => std.json.push_str_with(mut out, s, std.json.PutStrOptions {}),
+        .JArr(items) => {
+            out.push_byte(91u8)
+            for i in 0..items.len() {
+                if i > 0 { out.push_byte(44u8) }
+                write_jval_compact(items[i], mut out)
+            }
+            out.push_byte(93u8)
+        },
+        .JObj(fields) => {
+            out.push_byte(123u8)
+            for i in 0..fields.len() {
+                if i > 0 { out.push_byte(44u8) }
+                std.json.push_str_with(mut out, fields[i].0, std.json.PutStrOptions {})
+                out.push_byte(58u8)
+                write_jval_compact(fields[i].1, mut out)
+            }
+            out.push_byte(125u8)
+        },
+    }
+}
+
+/// JSON 转文档模型（按表格优先，非表格转为段落）。
+pub fn model_from_json(text: str) -> DocModel fails { AppError } {
+    let sheets = parse_json_to_sheets(text)?
+    model_from_sheets(sheets.view_of(), true)
+}

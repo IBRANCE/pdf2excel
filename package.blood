@@ -1,6 +1,5 @@
-/// `pdf2excel`: PDF 转 Excel（.xlsx / .csv）命令行工具（使用 Blood 语言实现）。
-/// 纯 Blood 生成 XLSX（基于 `zip` 包）与 CSV；解析 PDF 优先使用 `pdf` 包纯 Blood 引擎，
-/// 对含 CID/CJK 字体、ToUnicode 或布局复杂的 PDF 自动回退到本机 `pdftotext`（Poppler）。
+/// `pdf2excel`: 纯 Blood 多格式转换工具（支持 PDF / DOCX / XLSX / CSV / JSON / MD / TXT 互转）。
+/// 解析与生成均在 Blood 内部完成（基于 `pdf` 对象解析、`zip` 包与自研 DOCX/PDF/CMap 引擎），不调用外部转换程序。
 Package {
     name: "pdf2excel"
     version: "0.1.0"

@@ -1,0 +1,589 @@
+namespace pdf2excel
+
+// 纯 Blood Office 与文本格式读取器（DOCX / XLSX / CSV / Markdown / TXT），不调用外部程序。
+
+fn xml_unescape(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let b = std.bytes.of_str(s)
+    let i = 0u64
+    while i < b.len() {
+        if b[i] == 38u8 { // '&'
+            let semi = find_byte(b, 59u8, i + 1)
+            if semi < b.len() && semi - i <= 12 {
+                let ent = b[i + 1..semi]
+                let repl: str = if byte_slice_eq(ent, "amp") { "&" }
+                    else if byte_slice_eq(ent, "lt") { "<" }
+                    else if byte_slice_eq(ent, "gt") { ">" }
+                    else if byte_slice_eq(ent, "quot") { "\"" }
+                    else if byte_slice_eq(ent, "apos") { "'" }
+                    else if ent.len() > 1 && ent[0] == 35u8 {
+                        // numeric character reference &#...; or &#x...;
+                        let hex = ent.len() > 2 && (ent[1] == 120u8 || ent[1] == 88u8)
+                        let digits = if hex { ent[2..ent.len()] } else { ent[1..ent.len()] }
+                        let cp: u32 = 0
+                        if hex { cp = hex_val4_u32(digits) }
+                        else { cp = dec_digits_u32(digits) }
+                        let bb = std.bytes.Bytes.new()
+                        push_utf8_cp(cp, mut bb)
+                        out.push_bytes(bb.view_of())
+                        i = semi + 1
+                        continue
+                    } else { "" }
+                if !repl.is_empty() {
+                    out.push_str(repl)
+                    i = semi + 1
+                    continue
+                }
+            }
+        }
+        out.push_byte(b[i])
+        i += 1
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+fn byte_slice_eq(a: [u8], b: str) -> bool {
+    let bb = std.bytes.of_str(b)
+    if a.len() != bb.len() { return false }
+    for i in 0..a.len() { if a[i] != bb[i] { return false } }
+    true
+}
+
+fn find_byte(b: [u8], target: u8, from: u64) -> u64 {
+    let i = from
+    while i < b.len() {
+        if b[i] == target { return i }
+        i += 1
+    }
+    b.len()
+}
+
+fn hex_val4_u32(b: [u8]) -> u32 {
+    let v = 0u32
+    for c in b {
+        let d: u32 = if c >= 48u8 && c <= 57u8 { (c - 48u8).to_u32() }
+            else if c >= 97u8 && c <= 102u8 { (c - 97u8).to_u32() + 10u32 }
+            else if c >= 65u8 && c <= 70u8 { (c - 65u8).to_u32() + 10u32 }
+            else { 0u32 }
+        v = (v << 4) | d
+    }
+    v
+}
+
+fn dec_digits_u32(b: [u8]) -> u32 {
+    let v = 0u32
+    for c in b {
+        if c >= 48u8 && c <= 57u8 { v = v * 10u32 + (c - 48u8).to_u32() }
+    }
+    v
+}
+
+// 简单的 XML 标签扫描辅助：按 `<tag ...>` / `</tag>` / `<tag .../>` 顺序产生事件。
+struct XmlTok {
+    is_close: bool = false,
+    is_self_close: bool = false,
+    tag: str = "",
+    attrs: str = "",
+    content: str = "", // text between tags when non-empty
+}
+
+fn next_xml_tokens(xml: str) -> Vec<XmlTok> {
+    let b = std.bytes.of_str(xml)
+    let out: Vec<XmlTok> = Vec.new<XmlTok>()
+    let i = 0u64
+    while i < b.len() {
+        if b[i] != 60u8 { // text run
+            let start = i
+            while i < b.len() && b[i] != 60u8 { i += 1 }
+            let txt = xml_unescape(std.text.from_utf8_lossy(b[start..i]))
+            out.push(XmlTok { content: txt })
+            continue
+        }
+        // skip comments / declarations / PI
+        if i + 1 < b.len() && (b[i+1] == 33u8 || b[i+1] == 63u8) {
+            while i < b.len() && b[i] != 62u8 { i += 1 }
+            i += 1
+            continue
+        }
+        let end = i + 1
+        // Find '>' not inside quotes
+        let in_q: u8 = 0u8
+        while end < b.len() {
+            let c = b[end]
+            if in_q != 0u8 {
+                if c == in_q { in_q = 0u8 }
+            } else if c == 34u8 || c == 39u8 {
+                in_q = c
+            } else if c == 62u8 { break }
+            end += 1
+        }
+        let inner = std.text.from_utf8_lossy(b[i+1..end]).trim()
+        i = end + 1
+        if inner.is_empty() { continue }
+        let is_close = inner.starts_with("/")
+        let is_self = inner.ends_with("/")
+        let clean = if is_close { trim_text(inner[1..inner.len()]) } else if is_self { trim_text(inner[0..inner.len()-1]) } else { inner }
+        let cb = std.bytes.of_str(clean)
+        let sp = 0u64
+        while sp < cb.len() && cb[sp] != 32u8 && cb[sp] != 9u8 && cb[sp] != 10u8 && cb[sp] != 13u8 { sp += 1 }
+        let tag = std.text.from_utf8_lossy(cb[0..sp])
+        let attrs = if sp < cb.len() { std.text.from_utf8_lossy(cb[sp..cb.len()]) } else { "" }
+        out.push(XmlTok { is_close: is_close, is_self_close: is_self, tag: tag, attrs: attrs, content: "" })
+    }
+    out
+}
+
+fn attr_value(attrs: str, key: str) -> str {
+    let k1 = "${key}=\""
+    let pos1 = std.text.find(attrs, k1) ?? 0u64
+    if pos1 > 0u64 || (attrs.len() > 0 && attrs.starts_with(k1)) {
+        let start = pos1 + k1.len()
+        let ab = std.bytes.of_str(attrs)
+        let e = start
+        while e < ab.len() && ab[e] != 34u8 { e += 1 }
+        return xml_unescape(std.text.from_utf8_lossy(ab[start..e]))
+    }
+    // try single quotes
+    let k2 = "${key}='"
+    let p2 = std.text.find(attrs, k2) ?? (1u64 << 60)
+    if p2 < (1u64 << 59) {
+        let start = p2 + k2.len()
+        let ab = std.bytes.of_str(attrs)
+        let e = start
+        while e < ab.len() && ab[e] != 39u8 { e += 1 }
+        return xml_unescape(std.text.from_utf8_lossy(ab[start..e]))
+    }
+    ""
+}
+
+// ==================== CSV 读取 ====================
+
+pub fn parse_csv_bytes(data: [u8]) -> Vec<Vec<str>> {
+    // Strip UTF-8 BOM
+    let start_off = if data.len() >= 3 && data[0] == 0xEFu8 && data[1] == 0xBBu8 && data[2] == 0xBFu8 { 3u64 } else { 0u64 }
+    let b = data[start_off..data.len()]
+    let rows: Vec<Vec<str>> = Vec.new<Vec<str>>()
+    let row: Vec<str> = Vec.new<str>()
+    let cur = std.bytes.Bytes.new()
+    let i = start_off
+    let in_q = false
+    let _ = i
+    let pos = 0u64
+    while pos < b.len() {
+        let ch = b[pos]
+        if in_q {
+            if ch == 34u8 {
+                if pos + 1 < b.len() && b[pos + 1] == 34u8 {
+                    cur.push_byte(34u8)
+                    pos += 2
+                    continue
+                }
+                in_q = false
+            } else {
+                cur.push_byte(ch)
+            }
+            pos += 1
+            continue
+        }
+        if ch == 34u8 && cur.len() == 0 { in_q = true; pos += 1; continue }
+        if ch == 44u8 {
+            row.push(std.text.from_utf8_lossy(cur))
+            cur.clear()
+            pos += 1
+            continue
+        }
+        if ch == 13u8 || ch == 10u8 {
+            row.push(std.text.from_utf8_lossy(cur))
+            cur.clear()
+            if ch == 13u8 && pos + 1 < b.len() && b[pos + 1] == 10u8 { pos += 2 } else { pos += 1 }
+            // ignore completely empty trailing rows
+            if row.len() > 1 || (row.len() == 1 && !row[0].is_empty()) { rows.push(row.view_of().to_vec()) }
+            row.clear()
+            continue
+        }
+        cur.push_byte(ch)
+        pos += 1
+    }
+    if cur.len() > 0 || row.len() > 0 {
+        row.push(std.text.from_utf8_lossy(cur))
+        rows.push(row)
+    }
+    rows
+}
+
+// ==================== XLSX 读取 ====================
+
+fn col_ref_to_index(cell_ref: str) -> u64 {
+    let b = std.bytes.of_str(cell_ref)
+    let idx = 0u64
+    for c in b {
+        if c >= 65u8 && c <= 90u8 { idx = idx * 26u64 + (c - 64u8).to_u64() }
+        else if c >= 97u8 && c <= 122u8 { idx = idx * 26u64 + (c - 96u8).to_u64() }
+        else { break }
+    }
+    if idx == 0 { return 0 }
+    idx - 1
+}
+
+fn zip_read_str(archive: zip.Archive, path: str) -> str fails { AppError } {
+    let bytes = try { archive.bytes(path, zip.Options.default())? } catch {
+        _ => fail AppError.Export { msg: "在压缩包中找不到 ${path}" }
+    }
+    std.text.from_utf8_lossy(bytes)
+}
+
+fn trim_row_cells_vec(row: Vec<str>) -> Vec<str> {
+    let n = row.len()
+    let cut = n
+    while cut > 0u64 && row[cut - 1u64].trim().is_empty() { cut -= 1u64 }
+    let out: Vec<str> = Vec.new<str>()
+    for i in 0..cut { out.push(row[i].clone()) }
+    out
+}
+
+pub fn read_xlsx_bytes(data: [u8]) -> Vec<Sheet> fails { AppError } {
+    let archive = zip.Archive.from_bytes(data) catch { _ => fail AppError.Export { msg: "Excel 文件不是有效的 ZIP 包" } }
+    // shared strings
+    let shared: Vec<str> = Vec.new<str>()
+    if archive.find("xl/sharedStrings.xml") is .Some(_) {
+        let ss_xml = zip_read_str(archive, "xl/sharedStrings.xml")?
+        let toks = next_xml_tokens(ss_xml)
+        let in_si = false
+        let cur_si = std.bytes.Bytes.new()
+        for t in toks {
+            if !t.tag.is_empty() {
+                if t.tag == "si" && !t.is_close { in_si = true; cur_si.clear() }
+                else if t.tag == "si" && t.is_close {
+                    shared.push(std.text.from_utf8_lossy(cur_si))
+                    in_si = false
+                }
+            } else if in_si {
+                cur_si.push_str(t.content)
+            }
+        }
+    }
+
+    // sheet names from workbook.xml
+    let sheet_names: Vec<str> = Vec.new<str>()
+    if archive.find("xl/workbook.xml") is .Some(_) {
+        let wb_xml = zip_read_str(archive, "xl/workbook.xml")?
+        let toks = next_xml_tokens(wb_xml)
+        for t in toks {
+            if !t.is_close && t.tag == "sheet" {
+                let nm = attr_value(t.attrs, "name")
+                sheet_names.push(if nm.is_empty() { "Sheet1" } else { nm })
+            }
+        }
+    }
+
+    let sheets: Vec<Sheet> = Vec.new<Sheet>()
+    // Collect worksheet paths sorted by sheet index
+    let sheet_idx = 1u64
+    loop {
+        let path = "xl/worksheets/sheet${sheet_idx}.xml"
+        if archive.find(path) is .None { break }
+        let xml = zip_read_str(archive, path)?
+        let toks = next_xml_tokens(xml)
+        let rows: Vec<Vec<str>> = Vec.new<Vec<str>>()
+        let cur_row: Vec<str> = Vec.new<str>()
+        let in_c = false
+        let cell_type = ""
+        let cell_r = ""
+        let cur_val = std.bytes.Bytes.new()
+        for t in toks {
+            if !t.tag.is_empty() {
+                if t.tag == "row" && !t.is_close {
+                    cur_row.clear()
+                } else if t.tag == "row" && t.is_close {
+                    rows.push(trim_row_cells_vec(cur_row))
+                    cur_row.clear()
+                } else if t.tag == "c" && !t.is_close && !t.is_self_close {
+                    in_c = true
+                    cell_type = attr_value(t.attrs, "t")
+                    cell_r = attr_value(t.attrs, "r")
+                    cur_val.clear()
+                } else if t.tag == "c" && (t.is_close || t.is_self_close) {
+                    let txt = std.text.from_utf8_lossy(cur_val)
+                    let val = if cell_type == "s" {
+                        let si = std.num.parse_u64(txt) ?? 0u64
+                        if si < shared.len() { shared[si].clone() } else { "" }
+                    } else { txt }
+                    let col_idx = if !cell_r.is_empty() { col_ref_to_index(cell_r) } else { cur_row.len() }
+                    while cur_row.len() <= col_idx { cur_row.push("") }
+                    cur_row[col_idx] = val
+                    in_c = false
+                    cur_val.clear()
+                }
+            } else if in_c {
+                cur_val.push_str(t.content)
+            }
+        }
+        let sname = if sheet_idx - 1 < sheet_names.len() { sheet_names[sheet_idx - 1].clone() } else { "Sheet_${sheet_idx}" }
+        sheets.push(Sheet { name: sname, rows: rows })
+        sheet_idx += 1
+        if sheet_idx > 10000 { break }
+    }
+    if sheets.is_empty() { sheets.push(Sheet { name: "Sheet1", rows: [] }) }
+    sheets
+}
+
+// ==================== DOCX 读取 ====================
+
+fn local_tag(tag: str) -> str {
+    let b = std.bytes.of_str(tag)
+    let start = 0u64
+    for i in 0..b.len() { if b[i] == 58u8 { start = i + 1u64 } }
+    tag[start..tag.len()]
+}
+
+fn pstyle_to_kind(pstyle: str) -> BlockKind {
+    if pstyle == "Heading1" || pstyle == "1" || pstyle == "heading1" { return .Heading1 }
+    if pstyle == "Heading2" || pstyle == "2" || pstyle == "heading2" { return .Heading2 }
+    if pstyle == "Heading3" || pstyle == "3" || pstyle == "heading3" { return .Heading3 }
+    .Para
+}
+
+pub fn read_docx_bytes(data: [u8]) -> DocModel fails { AppError } {
+    let archive = zip.Archive.from_bytes(data) catch { _ => fail AppError.Export { msg: "Word 文件不是有效的 DOCX 压缩包" } }
+    let xml = zip_read_str(archive, "word/document.xml")?
+    let toks = next_xml_tokens(xml)
+    let m = DocModel {}
+    let depth_tbl: u64 = 0
+    let in_p = false
+    let p_kind: BlockKind = .Para
+    let p_text = std.bytes.Bytes.new()
+    let in_tc = false
+    let tc_text = std.bytes.Bytes.new()
+    let tbl_rows: Vec<Vec<str>> = Vec.new<Vec<str>>()
+    let cur_tr: Vec<str> = Vec.new<str>()
+    let in_tr = false
+
+    for t in toks {
+        if t.tag.is_empty() {
+            if in_tc { tc_text.push_str(t.content) } else if in_p { p_text.push_str(t.content) }
+            continue
+        }
+        if local_tag(t.tag) == "tbl" && !t.is_close {
+            depth_tbl += 1
+            if depth_tbl == 1 { tbl_rows.clear() }
+        } else if local_tag(t.tag) == "tbl" && t.is_close {
+            if depth_tbl == 1 { model_push_table(mut m, tbl_rows.view_of().to_vec()) }
+            if depth_tbl > 0 { depth_tbl -= 1 }
+        } else if depth_tbl > 0 {
+            if local_tag(t.tag) == "tr" && !t.is_close { in_tr = true; cur_tr.clear() }
+            else if local_tag(t.tag) == "tr" && t.is_close {
+                if in_tr { tbl_rows.push(cur_tr.view_of().to_vec()) }
+                in_tr = false
+            } else if local_tag(t.tag) == "tc" && !t.is_close { in_tc = true; tc_text.clear() }
+            else if local_tag(t.tag) == "tc" && t.is_close {
+                if in_tc { cur_tr.push(std.text.from_utf8_lossy(tc_text).trim()) }
+                in_tc = false
+            }
+        } else {
+            if local_tag(t.tag) == "p" && !t.is_close {
+                in_p = true; p_text.clear(); p_kind = .Para
+            } else if local_tag(t.tag) == "pStyle" && in_p {
+                let v = attr_value(t.attrs, "w:val")
+                if v.is_empty() { p_kind = pstyle_to_kind(attr_value(t.attrs, "val")) } else { p_kind = pstyle_to_kind(v) }
+            } else if local_tag(t.tag) == "p" && t.is_close {
+                if in_p { model_push_text(mut m, p_kind, std.text.from_utf8_lossy(p_text)) }
+                in_p = false
+            }
+        }
+    }
+    m
+}
+
+fn pstyle_helper(s: str) -> BlockKind { pstyle_to_kind(s) }
+
+/// 解析 Markdown 文本为文档模型（支持 # 标题、- 列表、GFM 管道表格、普通段落）。
+pub fn parse_markdown_to_model(text: str) -> DocModel {
+    let m = DocModel {}
+    let clean = text.replace("\r\n", "\n").replace("\r", "\n")
+    let lines = clean.lines()
+    let i = 0u64
+    while i < lines.len() {
+        let raw = lines[i]
+        let t = raw.trim()
+        if t.is_empty() { i += 1; continue }
+        if t.starts_with("### ") {
+            model_push_text(mut m, .Heading3, t[4..t.len()])
+            i += 1
+        } else if t.starts_with("## ") {
+            model_push_text(mut m, .Heading2, t[3..t.len()])
+            i += 1
+        } else if t.starts_with("# ") {
+            model_push_text(mut m, .Heading1, t[2..t.len()])
+            i += 1
+        } else if t.starts_with("|") {
+            // Table block: collect consecutive pipe lines
+            let rows: Vec<Vec<str>> = Vec.new<Vec<str>>()
+            while i < lines.len() {
+                let lt = lines[i].trim()
+                if !lt.starts_with("|") { break }
+                let cells = split_md_row(lt)
+                // Skip separator row |---|---|
+                let is_sep = is_md_sep_row(cells)
+                if !is_sep { rows.push(cells) }
+                i += 1
+            }
+            model_push_table(mut m, rows)
+        } else if t.starts_with("- ") || t.starts_with("* ") || t.starts_with("• ") {
+            model_push_text(mut m, .Bullet, t[2..t.len()])
+            i += 1
+        } else {
+            model_push_text(mut m, .Para, t)
+            i += 1
+        }
+    }
+    m
+}
+
+fn is_md_sep_row(cells: [str]) -> bool {
+    if cells.len() == 0 { return false }
+    for c in cells { if !is_md_sep_cell(c) { return false } }
+    true
+}
+
+fn split_md_row(line: str) -> Vec<str> {
+    let s = line.trim()
+    if s.starts_with("|") { s = trim_text(s[1..s.len()]) }
+    if s.ends_with("|") && !s.ends_with("\\|") { s = trim_text(s[0..s.len()-1]) }
+    // Simple split respecting escaped \|
+    let out: Vec<str> = Vec.new<str>()
+    let cur = std.bytes.Bytes.new()
+    let b = std.bytes.of_str(s)
+    let i = 0u64
+    while i < b.len() {
+        if b[i] == 92u8 && i + 1 < b.len() && b[i+1] == 124u8 {
+            cur.push_byte(124u8)
+            i += 2
+            continue
+        }
+        if b[i] == 124u8 {
+            out.push(std.text.from_utf8_lossy(cur).trim())
+            cur.clear()
+        } else {
+            cur.push_byte(b[i])
+        }
+        i += 1
+    }
+    out.push(std.text.from_utf8_lossy(cur).trim())
+    out
+}
+
+fn is_md_sep_cell(c: str) -> bool {
+    let t = c.trim()
+    if t.is_empty() { return false }
+    for ch in t.chars() {
+        if ch != 45u32 && ch != 58u32 { return false }
+    }
+    true
+}
+
+/// 将纯文本解析为文档模型：空行分段；相邻多个制表符分隔的行识别为表格块；编号标题识别为标题。
+pub fn parse_plain_text_to_model(text: str) -> DocModel {
+    let clean = text.replace("\r\n", "\n").replace("\r", "\n")
+    let lines = clean.lines()
+    let m = DocModel {}
+    let cur_para: Vec<str> = Vec.new<str>()
+    let i = 0u64
+
+    // flush paragraph helper via inline loop
+    while i < lines.len() {
+        let raw = lines[i]
+        let t = raw.trim()
+        if t.is_empty() {
+            push_para_lines(cur_para.view_of(), mut m)
+            cur_para.clear()
+            i += 1
+            continue
+        }
+        // Check tab-separated table block (>=2 consecutive lines containing tab)
+        if raw.contains("\t") {
+            push_para_lines(cur_para.view_of(), mut m)
+            cur_para.clear()
+            let rows: Vec<Vec<str>> = Vec.new<Vec<str>>()
+            while i < lines.len() {
+                let lt = lines[i]
+                if !lt.contains("\t") || lt.trim().is_empty() { break }
+                let parts = lt.split("\t")
+                let cells: Vec<str> = Vec.new<str>()
+                for p in parts { cells.push(p.trim()) }
+                rows.push(cells)
+                i += 1
+            }
+            model_push_table(mut m, rows)
+            continue
+        }
+        if t.starts_with("第") && t.contains("页") && t.len() < 24 {
+            i += 1
+            continue
+        }
+        cur_para.push(t)
+        i += 1
+    }
+    push_para_lines(cur_para.view_of(), mut m)
+    m
+}
+
+fn push_para_lines(parts_in: [str], mut m: DocModel) {
+    if parts_in.is_empty() { return }
+    let parts = parts_in
+    // Join consecutive short lines into paragraphs unless lines look like separate list items
+    for p in parts {
+        let t = trim_text(p)
+        if t.is_empty() { continue }
+        if t.starts_with("- ") {
+            model_push_text(mut m, .Bullet, t[2..t.len()])
+        } else if t.len() <= 40 && (t.ends_with("：") || t.starts_with("第")) {
+            model_push_text(mut m, .Heading2, t)
+        } else {
+            model_push_text(mut m, .Para, t)
+        }
+    }
+}
+
+/// 按扩展名识别输入文件并解析为统一文档模型。
+pub fn parse_input_to_model(path: str, pages_spec: str) -> DocModel needs { std.sys.Fs } fails { AppError } {
+    let data = std.sys.Fs.read(path) catch { e => fail AppError.Io { path: path.clone(), msg: "无法读取文件" } }
+    let ext = file_ext_lower(path)
+    if ext == "pdf" {
+        let parsed = extract_pdf_native(data.view_of(), pages_spec)?
+        return pdf_native_to_model(parsed, true)
+    }
+    if ext == "docx" {
+        return read_docx_bytes(data.view_of())?
+    }
+    if ext == "xlsx" {
+        let sheets = read_xlsx_bytes(data.view_of())?
+        return model_from_sheets(sheets.view_of(), true)
+    }
+    if ext == "csv" || ext == "tsv" {
+        let rows = parse_csv_bytes(data.view_of())
+        let single_sh: [Sheet] = [Sheet { name: "Sheet1", rows: rows }]
+        return model_from_sheets(single_sh, false)
+    }
+    if ext == "json" {
+        return model_from_json(std.text.from_utf8_lossy(data))?
+    }
+    if ext == "md" || ext == "markdown" {
+        return parse_markdown_to_model(std.text.from_utf8_lossy(data))
+    }
+    parse_plain_text_to_model(std.text.from_utf8_lossy(data))
+}
+
+pub fn file_ext_lower(path: str) -> str {
+    let b = std.bytes.of_str(path)
+    let dot = 0u64
+    let found = false
+    let pos = 0u64
+    for i in 0..b.len() {
+        if b[i] == 46u8 { pos = i; found = true }
+        if b[i] == 47u8 { found = false }
+    }
+    if found && pos + 1 < b.len() {
+        return std.text.lower(std.text.from_utf8_lossy(b[pos+1..b.len()]))
+    }
+    ""
+}

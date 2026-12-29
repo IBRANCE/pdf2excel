@@ -1,0 +1,287 @@
+namespace pdf2excel
+
+// 统一多格式转换调度器（全纯 Blood，不调用 pdftotext / LibreOffice / pandoc 等外部转换程序）。
+// 支持输入：PDF、DOCX、XLSX、CSV、JSON、MD (Markdown)、TXT
+// 支持输出：xlsx、csv、docx、pdf、md、txt、json
+
+
+
+
+pub fn target_format_at(idx: u64) -> str {
+    if idx == 1u64 { return "docx" }
+    if idx == 2u64 { return "pdf" }
+    if idx == 3u64 { return "csv" }
+    if idx == 4u64 { return "md" }
+    if idx == 5u64 { return "txt" }
+    if idx == 6u64 { return "json" }
+    "xlsx"
+}
+
+pub fn target_label_at(idx: u64) -> str {
+    match idx {
+        1u64 => "Word (.docx)",
+        2u64 => "PDF (.pdf)",
+        3u64 => "CSV (.csv)",
+        4u64 => "Markdown (.md)",
+        5u64 => "纯文本 (.txt)",
+        6u64 => "JSON (.json)",
+        _ => "Excel (.xlsx)",
+    }
+}
+
+pub fn target_ext_by_index(idx: u64) -> str {
+    if idx >= 7u64 { return "xlsx" }
+    target_format_at(idx)
+}
+
+pub fn target_label_by_index(idx: u64) -> str {
+    if idx >= 7u64 { return "Excel (.xlsx)" }
+    target_label_at(idx)
+}
+
+pub fn ext_to_target_index(ext: str) -> Option<u64> {
+    let e = std.text.lower(ext)
+    if e == "xlsx" { return .Some(0u64) }
+    if e == "docx" { return .Some(1u64) }
+    if e == "pdf" { return .Some(2u64) }
+    if e == "csv" { return .Some(3u64) }
+    if e == "md" || e == "markdown" { return .Some(4u64) }
+    if e == "txt" { return .Some(5u64) }
+    if e == "json" { return .Some(6u64) }
+    .None
+}
+
+pub fn is_supported_input_ext(ext: str) -> bool {
+    match std.text.lower(ext) {
+        "pdf" | "docx" | "xlsx" | "csv" | "tsv" | "json" | "md" | "markdown" | "txt" => true,
+        _ => false,
+    }
+}
+
+pub struct ConvOptions {
+    pub target_idx: u64 = 0u64,
+    /// PDF 表格重建模式：0 自动列聚类（推荐），1 纯文本行，2 按空格切分列
+    pub pdf_table_mode: u64 = 0u64,
+    pub pages_spec: str = "",
+    pub one_sheet: bool = true,
+    pub numbers: bool = true,
+    pub header_style: bool = true,
+    pub auto_width: bool = true,
+    pub bom: bool = true,
+    pub out_dir: str = "",
+    pub same_dir: bool = true,
+}
+
+fn base_name_no_ext(path: str) -> str {
+    let nm = basename_of(path)
+    let b = std.bytes.of_str(nm)
+    let pos = 0u64
+    let found = false
+    for i in 0..b.len() {
+        if b[i] == 46u8 { pos = i; found = true }
+    }
+    if found && pos > 0u64 { return std.text.from_utf8_lossy(b[0..pos]) }
+    nm
+}
+
+pub fn compute_output_path(input_path: str, opts: ConvOptions, is_dir_input: bool) -> str {
+    let ext = target_ext_by_index(opts.target_idx)
+    let stem = base_name_no_ext(input_path)
+    if opts.out_dir.trim().is_empty() && opts.same_dir {
+        return replace_file_stem_and_ext(input_path, "${stem}.${ext}")
+    }
+    let dir = opts.out_dir.trim()
+    if dir.is_empty() {
+        return std.path.join(std.path.parent(input_path) ?? "", "${stem}.${ext}")
+    }
+    std.path.join(dir, "${stem}.${ext}")
+}
+
+fn replace_file_stem_and_ext(path: str, new_name: str) -> str {
+    let b = std.bytes.of_str(path)
+    let p = b.len()
+    let found = false
+    while p > 0u64 {
+        p -= 1u64
+        if b[p] == 47u8 { found = true; break }
+    }
+    if found { return "${std.text.from_utf8_lossy(b[0..(p + 1u64)])}${new_name}" }
+    new_name.clone()
+}
+
+/// 纯 Blood 执行单个文件转换，返回生成的文件路径列表（正常情况为 1 个）。
+pub fn convert_file_pure_blood(input_path: str, explicit_output: str, opts: ConvOptions) -> (Vec<str>, u64) needs { std.sys.Fs } fails { AppError } {
+    let data = std.sys.Fs.read(input_path) catch { e => fail AppError.Io { path: input_path.clone(), msg: "无法读取输入文件" } }
+    let ext = file_ext_lower(input_path)
+    if !is_supported_input_ext(ext) {
+        fail AppError.Export { msg: "不支持的输入格式 .${ext}（支持 PDF / DOCX / XLSX / CSV / JSON / MD / TXT）" }
+    }
+
+    let target_ext = target_ext_by_index(opts.target_idx)
+    let is_xlsx = target_ext == "xlsx"
+    let is_csv = target_ext == "csv"
+
+    let cfg = Config.default()
+    cfg.input = input_path.clone()
+    cfg.numbers = opts.numbers
+    cfg.header_style = opts.header_style
+    cfg.auto_width = opts.auto_width
+    cfg.bom = opts.bom
+
+    if is_xlsx || is_csv {
+        let sheets = load_input_sheets(input_path, data.view_of(), ext, opts)?
+        if opts.one_sheet {
+            sheets = merge_sheets_into_one(sheets.view_of())
+        }
+        let out_path = explicit_output.clone()
+        if out_path.is_empty() {
+            out_path = compute_output_path(input_path, opts, false)
+        }
+        ensure_dir_for(out_path)?
+        if is_csv {
+            let bytes = write_csv_bytes(sheets.view_of(), cfg, !opts.one_sheet)
+            write_file_or_fail(out_path, bytes)?
+        } else {
+            let bytes = write_xlsx_bytes(sheets.view_of(), cfg)?
+            write_file_or_fail(out_path, bytes)?
+        }
+        let total_rows = sheets.fold(0u64) { (acc: u64, s: Sheet) -> u64 => acc + s.rows.len() }
+        return ([out_path.clone()], total_rows)
+    }
+
+    // Document-oriented targets: docx, pdf, md, txt, json
+    let model = load_input_model(input_path, data.view_of(), ext, opts)?
+    let out_path = explicit_output.clone()
+    if out_path.is_empty() {
+        out_path = compute_output_path(input_path, opts, false)
+    }
+    ensure_dir_for(out_path)?
+
+    if target_ext == "docx" {
+        let bytes = write_docx_bytes(model)?
+        write_file_or_fail(out_path, bytes)?
+    } else if target_ext == "pdf" {
+        let bytes = write_pdf_bytes(model, true)?
+        write_file_or_fail(out_path, bytes)?
+    } else if target_ext == "md" {
+        let text = model_to_markdown(model)
+        write_file_or_fail(out_path, std.bytes.of_str(text))?
+    } else if target_ext == "txt" {
+        let text = model_to_plain_text(model)
+        write_file_or_fail(out_path, std.bytes.of_str(text))?
+    } else if target_ext == "json" {
+        let text = model_to_json_str(model)
+        write_file_or_fail(out_path, std.bytes.of_str(text))?
+    }
+    ( [out_path.clone()], model.blocks.len() )
+}
+
+fn load_input_sheets(path: str, data: [u8], ext: str, opts: ConvOptions) -> Vec<Sheet> fails { AppError } {
+    if ext == "xlsx" { return read_xlsx_bytes(data)? }
+    if ext == "csv" || ext == "tsv" {
+        let rows = parse_csv_bytes(data)
+        return [Sheet { name: "Sheet1", rows: rows }]
+    }
+    if ext == "json" {
+        return parse_json_to_sheets(std.text.from_utf8_lossy(data))?
+    }
+    if ext == "pdf" {
+        let parsed = extract_pdf_native(data, opts.pages_spec)?
+        return pdf_native_to_sheets(parsed, opts.one_sheet, opts.pdf_table_mode)
+    }
+    // docx / md / txt -> model -> sheets
+    let m = load_input_model(path, data, ext, opts)?
+    let sheets = model_to_sheets(m)
+    return sheets
+}
+
+fn load_input_model(path: str, data: [u8], ext: str, opts: ConvOptions) -> DocModel fails { AppError } {
+    if ext == "pdf" {
+        let parsed = extract_pdf_native(data, opts.pages_spec)?
+        // Build model with page breaks as headings, and merge contiguous non-empty text lines into paragraphs
+        let m = DocModel {}
+        for idx in 0..parsed.pages.len() {
+            let pg = parsed.pages[idx]
+            if !opts.one_sheet || idx > 0u64 {
+                // page separator only when pages are long enough
+            }
+            let lines = pg.plain.split("\n")
+            for ln in lines {
+                let t = ln.trim()
+                if t.is_empty() { continue }
+                model_push_text(mut m, .Para, t)
+            }
+        }
+        if m.blocks.is_empty() && !parsed.pages.is_empty() {
+            // PDF 纯表格模式但文本行为空时回退到表格模型
+            let tmodel = model_from_sheets(pdf_native_to_sheets(parsed, true, 0).view_of(), false)
+            return tmodel
+        }
+        return m
+    }
+    if ext == "docx" { return read_docx_bytes(data)? }
+    if ext == "xlsx" {
+        let sheets = read_xlsx_bytes(data)?
+        return model_from_sheets(sheets.view_of(), true)
+    }
+    if ext == "csv" || ext == "tsv" {
+        let rows = parse_csv_bytes(data)
+        let sarr: [Sheet] = [Sheet { name: "Sheet1", rows: rows }]
+        return model_from_sheets(sarr, false)
+    }
+    if ext == "json" { return model_from_json(std.text.from_utf8_lossy(data))? }
+    if ext == "md" || ext == "markdown" { return parse_markdown_to_model(std.text.from_utf8_lossy(data)) }
+    parse_plain_text_to_model(std.text.from_utf8_lossy(data))
+}
+
+fn write_file_or_fail(path: str, bytes: Vec<u8>) needs { std.sys.Fs } fails { AppError } {
+    std.sys.Fs.write(path, bytes) catch { e => fail AppError.Io { path: path.clone(), msg: "写入输出文件失败" } }
+}
+
+fn ensure_dir_for(path: str) needs { std.sys.Fs } fails { AppError } {
+    let parent = std.path.parent(path) ?? ""
+    if !parent.is_empty() {
+        std.sys.Fs.make_dir_all(parent) catch { e => fail AppError.Io { path: parent, msg: "创建输出目录失败" } }
+    }
+}
+
+/// 纯 Blood 解析用于界面预览的摘要模型（不生成图片，不产生外部进程）。
+pub struct PreviewSummary {
+    pub ok: bool = false,
+    pub message: str = "",
+    pub model: DocModel = DocModel {},
+}
+
+pub fn load_preview_summary(path: str, target_idx: u64) -> PreviewSummary needs { std.sys.Fs } {
+    let data = std.sys.Fs.read(path) catch { e => return PreviewSummary { ok: false, message: "无法读取文件", model: DocModel {} } }
+    let ext = file_ext_lower(path)
+    let opts = ConvOptions { target_idx: target_idx }
+    if ext == "pdf" {
+        let parsed = try { extract_pdf_native(data.view_of(), "")? } catch { e => return PreviewSummary { ok: false, message: format_app_error(e), model: DocModel {} } }
+        let m = DocModel {}
+        model_push_text(mut m, .Heading2, "PDF 共 ${parsed.page_count} 页（已加载 ${parsed.pages.len()} 页）")
+        if !parsed.pages.is_empty() {
+            for ln in parsed.pages[0].plain.lines() {
+                if m.blocks.len() >= 22u64 { break }
+                model_push_text(mut m, .Para, ln)
+            }
+        }
+        return PreviewSummary { ok: true, message: "", model: m }
+    }
+    let m = load_input_model(path, data.view_of(), ext, opts) catch { e => return PreviewSummary { ok: false, message: format_app_error(e), model: DocModel {} } }
+    PreviewSummary { ok: true, message: "", model: m }
+}
+
+fn format_app_error(move e: AppError) -> str {
+    match e {
+        .Io { path, msg } => "${msg}：${path}",
+        .Pdf { path, msg } => msg,
+        .Usage { msg } => msg,
+        .Export { msg } => msg,
+        .MissingTool { tool, hint } => "${tool}: ${hint}",
+    }
+}
+
+pub fn app_err_text(move e: AppError) -> str {
+    format_app_error(move e)
+}

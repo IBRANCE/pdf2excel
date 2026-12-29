@@ -12,28 +12,28 @@ fn looks_like_pdf(data: [u8]) -> bool {
 }
 
 const HELP_TEXT: str = """
-pdf2excel - 使用 Blood 语言实现的 PDF 转 Excel 工具
+格式转换工具 - 纯 Blood 多格式转换器（不依赖任何第三方转换引擎）
 
 用法:
-  pdf2excel <输入.pdf | 目录> [选项]
+  格式转换工具                          # 打开图形界面
+  pdf2excel <输入文件 | 目录> [选项]
+
+支持输入格式:
+  PDF (.pdf)   Word (.docx)   Excel (.xlsx)   CSV (.csv/.tsv)
+  JSON (.json) Markdown (.md) 纯文本 (.txt)
+
+支持输出格式（-f 指定）:
+  xlsx  Excel 工作簿     docx  Word 文档        pdf   PDF 文档（内嵌中文字体）
+  csv   CSV 表格         md    Markdown         txt   纯文本       json  JSON
 
 选项:
-  -o, --output <路径>    输出文件路径（输入为目录时作为输出目录，默认 <输入>_excel/）
-  -f, --format <格式>    输出格式: xlsx（默认）或 csv
+  -o, --output <路径>    输出文件路径（输入为目录时作为输出目录）
+  -f, --format <格式>    输出格式: xlsx / docx / pdf / csv / md / txt / json（默认 xlsx）
       --csv              等价于 -f csv
-  -m, --mode <模式>      提取模式:
-                           auto   （默认）优先 pdftotext -tsv 精确坐标聚类行列；无 Poppler 时回退纯 Blood 引擎
-                           tsv    使用 pdftotext -tsv 精确坐标聚类行与列（推荐表格）
-                           layout 使用 pdftotext -layout 文本布局切分列
-                           raw    按内容流顺序提取文本行
-                           pure   纯 Blood 内置引擎：完全不调用外部命令（仅支持简单单字节字体 PDF）
-      --tsv / --layout / --raw
-                         分别是 -m tsv / -m layout / -m raw 的快捷方式
-      --pages <范围>     页码范围（1 起始），如 1-3,5（默认全部页）
-      --password <密码>  PDF 打开密码
-      --one-sheet        所有页合并到同一个工作表 / 同一个 CSV（默认行为）
-      --split-sheets     每页拆分为单独的工作表（或按页分段输出 CSV）
-      --strings          所有单元格一律按文本写入（默认自动识别数值，保留 001 等编号格式）
+      --pages <范围>     PDF 页码范围（1 起始），如 1-3,5（默认全部页）
+      --one-sheet        表格页合并到同一个工作表（默认行为）
+      --split-sheets     按工作表/页拆分为多个 sheet
+      --strings          所有单元格一律按文本写入
       --no-style         不加粗首行、不冻结首行
       --no-width         不自动调整列宽
       --no-bom           CSV 输出不写入 UTF-8 BOM
@@ -41,10 +41,10 @@ pdf2excel - 使用 Blood 语言实现的 PDF 转 Excel 工具
   -V, --version          显示版本
 
 示例:
-  pdf2excel report.pdf
-  pdf2excel report.pdf -o out/report.xlsx --mode tsv
-  pdf2excel report.pdf -o data.csv --csv --pages 1-2
-  pdf2excel ./pdfs -o ./excel_out
+  pdf2excel report.pdf -f xlsx
+  pdf2excel notes.md -f pdf -o notes.pdf
+  pdf2excel data.csv -f xlsx
+  pdf2excel 报告.docx -f pdf
 """
 
 struct CliResult {
@@ -53,16 +53,8 @@ struct CliResult {
     pub one_sheet: bool,
     pub page_headers: bool,
     pub out_dir: str,
+    pub target_ext: str,
     pub err_msg: str,
-}
-
-fn default_output_for(input: str, fmt: Format) -> str {
-    let ext: str = if fmt is .Csv { "csv" } else { "xlsx" }
-    // 替换扩展名；无扩展名则直接追加
-    if input.ends_with(".pdf") || input.ends_with(".PDF") {
-        return std.text.concat(input[0..(input.len() - 4)], ".${ext}")
-    }
-    std.text.concat(input, ".${ext}")
 }
 
 fn parse_mode(s: str) -> Result<Mode, str> {
@@ -86,7 +78,7 @@ fn parse_format(s: str) -> Result<Format, str> {
 
 
 fn bad_cli(move cfg: Config, move msg: str) -> CliResult {
-    CliResult { run: false, cfg: move cfg, one_sheet: false, page_headers: true, out_dir: "", err_msg: msg }
+    CliResult { run: false, cfg: move cfg, one_sheet: false, page_headers: true, out_dir: "", target_ext: "", err_msg: msg }
 }
 
 fn arg_value(args: [str], i: u64, a: str) -> Result<str, str> {
@@ -102,17 +94,18 @@ fn parse_cli(args: [str]) -> CliResult {
     let one_sheet = true
     let out_dir = ""
     let page_headers = true
+    let target_ext = ""
     if args.is_empty() {
-        return CliResult { run: false, cfg: cfg, one_sheet: false, page_headers: true, out_dir: "", err_msg: "缺少输入 PDF 路径。\n\n${HELP_TEXT}" }
+        return CliResult { run: false, cfg: cfg, one_sheet: false, page_headers: true, out_dir: "", target_ext: "", err_msg: "缺少输入 PDF 路径。\n\n${HELP_TEXT}" }
     }
     let i: u64 = 0
     while i < args.len() {
         let a: str = args[i].clone()
         if a == "-h" || a == "--help" {
-            return CliResult { run: false, cfg: cfg, one_sheet: false, page_headers: true, out_dir: "", err_msg: HELP_TEXT }
+            return CliResult { run: false, cfg: cfg, one_sheet: false, page_headers: true, out_dir: "", target_ext: "", err_msg: HELP_TEXT }
         }
         if a == "-V" || a == "--version" {
-            return CliResult { run: false, cfg: cfg, one_sheet: false, page_headers: true, out_dir: "", err_msg: "pdf2excel 0.1.0 (Blood)" }
+            return CliResult { run: false, cfg: cfg, one_sheet: false, page_headers: true, out_dir: "", target_ext: "", err_msg: "格式转换工具 1.0.0 (纯 Blood)" }
         }
         if a == "-o" || a == "--output" {
             let v = match arg_value(args, i, a) { .Ok(x) => x, .Err(e) => return bad_cli(cfg, e) }
@@ -122,9 +115,14 @@ fn parse_cli(args: [str]) -> CliResult {
         }
         if a == "-f" || a == "--format" {
             let v = match arg_value(args, i, a) { .Ok(x) => x, .Err(e) => return bad_cli(cfg, e) }
-            cfg.format = match parse_format(v) {
-                .Ok(f) => f,
-                .Err(msg) => return CliResult { run: false, cfg: cfg, one_sheet: false, page_headers: true, out_dir: "", err_msg: msg },
+            let vl = std.text.lower(v)
+            if vl == "xlsx" || vl == "csv" {
+                cfg.format = if vl == "csv" { .Csv } else { .Xlsx }
+            } else if ext_to_target_index(vl) is .Some(idx_t) {
+                let _ = idx_t
+                target_ext = vl
+            } else {
+                return CliResult { run: false, cfg: cfg, one_sheet: false, page_headers: true, out_dir: "", target_ext: "", err_msg: "未知输出格式 '${v}'（支持 xlsx / docx / pdf / csv / md / txt / json）" }
             }
             i += 2
             continue
@@ -143,7 +141,7 @@ fn parse_cli(args: [str]) -> CliResult {
             let v = match arg_value(args, i, a) { .Ok(x) => x, .Err(e) => return bad_cli(cfg, e) }
             cfg.mode = match parse_mode(v) {
                 .Ok(m) => m,
-                .Err(msg) => return CliResult { run: false, cfg: cfg, one_sheet: false, page_headers: true, out_dir: "", err_msg: msg },
+                .Err(msg) => return CliResult { run: false, cfg: cfg, one_sheet: false, page_headers: true, out_dir: "", target_ext: "", err_msg: msg },
             }
             i += 2
             continue
@@ -191,23 +189,23 @@ fn parse_cli(args: [str]) -> CliResult {
             continue
         }
         if a.starts_with("-") && a != "-" {
-            return CliResult { run: false, cfg: cfg, one_sheet: false, page_headers: true, out_dir: "", err_msg: "未知选项 '${a}'\n\n${HELP_TEXT}" }
+            return CliResult { run: false, cfg: cfg, one_sheet: false, page_headers: true, out_dir: "", target_ext: "", err_msg: "未知选项 '${a}'\n\n${HELP_TEXT}" }
         }
         if !cfg.input.is_empty() {
-            return CliResult { run: false, cfg: cfg, one_sheet: false, page_headers: true, out_dir: "", err_msg: "只能指定一个输入文件或目录（收到额外参数 '${a}'）" }
+            return CliResult { run: false, cfg: cfg, one_sheet: false, page_headers: true, out_dir: "", target_ext: target_ext, err_msg: "只能指定一个输入文件或目录（收到额外参数 '${a}'）" }
         }
         cfg.input = a
         i += 1
     }
     if cfg.input.is_empty() {
-        return CliResult { run: false, cfg: cfg, one_sheet: false, page_headers: true, out_dir: "", err_msg: "缺少输入 PDF 路径" }
+        return CliResult { run: false, cfg: cfg, one_sheet: false, page_headers: true, out_dir: "", target_ext: target_ext, err_msg: "缺少输入文件路径" }
     }
     let _ = out_dir
     let _ = page_headers
     if !cfg.output.is_empty() && cfg.output.ends_with(".csv") && cfg.format is .Xlsx {
         cfg.format = .Csv
     }
-    CliResult { run: true, cfg: cfg, one_sheet: one_sheet, page_headers: page_headers, out_dir: out_dir, err_msg: "" }
+    CliResult { run: true, cfg: cfg, one_sheet: one_sheet, page_headers: page_headers, out_dir: out_dir, target_ext: target_ext, err_msg: "" }
 }
 
 fn format_io_error(e: std.sys.IoError) -> str {
@@ -254,7 +252,7 @@ fn rows_equal(a: [str], b: [str]) -> bool {
     true
 }
 
-fn merge_sheets_into_one(sheets: [Sheet]) -> Vec<Sheet> {
+pub fn merge_sheets_into_one(sheets: [Sheet]) -> Vec<Sheet> {
     let all_rows: Vec<Vec<str>> = Vec.new<Vec<str>>()
     let first_row: Vec<str> = if sheets.len() > 0u64 && sheets[0].rows.len() > 0u64 {
         sheets[0].rows[0].clone()
@@ -274,45 +272,14 @@ fn merge_sheets_into_one(sheets: [Sheet]) -> Vec<Sheet> {
     [Sheet { name: "Sheet1", rows: all_rows }]
 }
 
-fn convert_one_file(cfg_in: Config, out_path: str, one_sheet: bool) -> (u64, u64) needs { std.sys.Fs, std.sys.Process } fails { AppError } {
-    let data: Vec<u8> = try {
-        std.sys.Fs.read(cfg_in.input)?
-    } catch {
-        e => fail AppError.Io { path: cfg_in.input.clone(), msg: format_io_error(e) }
-    }
-    if !looks_like_pdf(data.view_of()) {
-        fail AppError.Pdf { path: cfg_in.input.clone(), msg: "输入文件不是有效的 PDF（缺少 %PDF 文件头）" }
-    }
-    let cfg = cfg_in
-    cfg.output = out_path.clone()
-    let sheets = extract_sheets(data, cfg)?
-    if one_sheet {
-        sheets = merge_sheets_into_one(sheets.view_of())
-    }
-    ensure_parent_dir(out_path)?
-    if cfg.format is .Csv {
-        let bytes = write_csv_bytes(sheets.view_of(), cfg, !one_sheet)
-        try { std.sys.Fs.write(out_path, bytes)? } catch {
-            e => fail AppError.Io { path: out_path.clone(), msg: format_io_error(e) }
-        }
-    } else {
-        let bytes = write_xlsx_bytes(sheets.view_of(), cfg)?
-        try { std.sys.Fs.write(out_path, bytes)? } catch {
-            e => fail AppError.Io { path: out_path.clone(), msg: format_io_error(e) }
-        }
-    }
-    let total_rows = sheets.fold(0u64) { (acc: u64, s: Sheet) -> u64 => acc + s.rows.len() }
-    (sheets.len(), total_rows)
-}
-
-fn collect_pdf_files(dir_path: str) -> Vec<str> needs { std.sys.Fs } fails { AppError } {
+fn collect_convertible_files(dir_path: str) -> Vec<str> needs { std.sys.Fs } fails { AppError } {
     let entries = try { std.sys.Fs.list(dir_path)? } catch {
         e => fail AppError.Io { path: dir_path.clone(), msg: format_io_error(e) }
     }
     let out: Vec<str> = Vec.new<str>()
     for e in entries {
         if e.kind is .Dir { continue }
-        if e.name.ends_with(".pdf") || e.name.ends_with(".PDF") {
+        if is_supported_input_ext(file_ext_lower(e.name)) {
             out.push(std.path.join(dir_path, e.name))
         }
     }
@@ -320,60 +287,39 @@ fn collect_pdf_files(dir_path: str) -> Vec<str> needs { std.sys.Fs } fails { App
     out
 }
 
-fn app_err_text(e: AppError) -> str {
-    match e {
-        .Usage { msg } => "参数错误：${msg}",
-        .Io { path, msg } => "文件读写错误（${path}）：${msg}",
-        .Pdf { path, msg } => if path.is_empty() { "PDF 解析失败：${msg}" } else { "PDF 解析失败（${path}）：${msg}" },
-        .MissingTool { tool, hint } => "缺少外部工具 ${tool}：${hint}",
-        .Export { msg } => "导出失败：${msg}",
-    }
-}
-
 pub fn main() -> u8 needs { std.sys.Host } {
     provide { std.sys.Host } {
         let args = std.os.args()
-        // 无参数启动（或显式 --gui）时进入纯 Blood 原生 GUI；从 Finder 拖入文件时参数是 .pdf 路径。
+        // 无参数启动或 --gui 时直接进入纯 Blood 原生 GUI
         if args.is_empty() || (args.len() == 1u64 && args[0] == "--gui") {
-            return provide {
-                GuiSys,
-                ui.WindowHost,
-                ui.desktop.DesktopSys,
-                ui.desktop.Host.Live,
-            } {
+            return provide { GuiSys, ui.WindowHost, ui.desktop.DesktopSys, ui.desktop.Host.Live } {
                 gui_main()
             }
         }
-        // Finder 右键「打开方式」或拖拽文件到 .app 图标传入的是 PDF/目录路径，转为 GUI 并自动载入。
-        if args.len() == 1u64 && args[0].ends_with(".pdf") && !args[0].contains("://") {
-            if std.sys.Fs.exists(args[0]) ?? false {
-                return provide {
-                    GuiSys,
-                    ui.WindowHost,
-                    ui.desktop.DesktopSys,
-                    ui.desktop.Host.Live,
-                } {
+        // 双击、「打开方式」、拖拽到 Dock 图标：单文件参数且属于支持格式时，进入 GUI 并自动载入
+        if args.len() == 1u64 && !args[0].starts_with("-") && !args[0].contains("://") && is_supported_input_ext(file_ext_lower(args[0])) {
+            if (std.sys.Fs.exists(args[0]) ?? false) {
+                return provide { GuiSys, ui.WindowHost, ui.desktop.DesktopSys, ui.desktop.Host.Live } {
                     gui_main_with_initial(args[0].clone())
                 }
             }
         }
+
         let parsed = parse_cli(args.view_of())
         if !parsed.run {
             let msg = parsed.err_msg
             let _ = std.sys.Stdio.eprintln(msg)
-            // 帮助或版本信息返回 0，参数错误返回 2
-            let is_info = msg == HELP_TEXT || msg == "pdf2excel 0.1.0 (Blood)"
+            let is_info = msg == HELP_TEXT || msg == "格式转换工具 1.0.0 (纯 Blood)"
             return if is_info { 0 } else { 2 }
         }
         let cfg = parsed.cfg
-        // 判断输入是否为目录
         let st: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.lstat(cfg.input)
-        let is_dir = match st {
-            .Ok(s) => s.kind is .Dir,
-            .Err(_) => false,
-        }
+        let is_dir = match st { .Ok(s) => s.kind is .Dir, .Err(_) => false }
+        let out_ext = if !parsed.target_ext.is_empty() { parsed.target_ext } else if cfg.format is .Csv { "csv" } else { "xlsx" }
+        let tidx = ext_to_target_index(out_ext) ?? 0u64
+
         if is_dir {
-            let files = match (try collect_pdf_files(cfg.input)) {
+            let files = match (try collect_convertible_files(cfg.input)) {
                 .Ok(f) => f,
                 .Err(e) => {
                     let _ = std.sys.Stdio.eprintln(app_err_text(e))
@@ -381,26 +327,30 @@ pub fn main() -> u8 needs { std.sys.Host } {
                 },
             }
             if files.is_empty() {
-                let _ = std.sys.Stdio.eprintln("目录下没有 PDF 文件：${cfg.input}")
+                let _ = std.sys.Stdio.eprintln("目录下没有可转换的文件：${cfg.input}")
                 return 1
             }
-            let out_root: str = if cfg.output.is_empty() { "${cfg.input}_excel" } else { cfg.output }
+            let out_root: str = if cfg.output.is_empty() { "${cfg.input}_converted" } else { cfg.output }
             std.sys.Fs.make_dir_all(out_root) ?? {}
             let done: u64 = 0
             let failed: u64 = 0
             for f in files {
-                let base_name = std.path.file_name_view_in(std.path.PathFlavor.Posix, f)
-                let leaf = match base_name {
-                    .Some(v) => v.to_owned(),
-                    .None => f.clone(),
+                let opts = ConvOptions {
+                    target_idx: tidx,
+                    pages_spec: cfg.pages_spec.clone(),
+                    one_sheet: parsed.one_sheet,
+                    numbers: cfg.numbers,
+                    header_style: cfg.header_style,
+                    auto_width: cfg.auto_width,
+                    bom: cfg.bom,
+                    out_dir: out_root.clone(),
+                    same_dir: false,
                 }
-                let out_name = default_output_for(leaf, cfg.format)
-                let target = std.path.join(out_root, out_name)
-                let mut_one = cfg
-                mut_one.input = f.clone()
-                match (try convert_one_file(mut_one, target, parsed.one_sheet)) {
-                    .Ok(stat) => {
-                        let _ = std.sys.Stdio.eprintln("已转换：${f} -> ${target}（${stat.0} 个工作表，${stat.1} 行）")
+                match (try convert_file_pure_blood(f, "", opts)) {
+                    .Ok(res) => {
+                        let paths = res.0
+                        let first_p = if paths.len() > 0 { paths[0].clone() } else { "" }
+                        let _ = std.sys.Stdio.eprintln("已转换：${f} -> ${first_p}")
                         done += 1
                     },
                     .Err(err) => {
@@ -409,19 +359,38 @@ pub fn main() -> u8 needs { std.sys.Host } {
                     },
                 }
             }
-            let _ = std.sys.Stdio.eprintln("批量转换完成：成功 ${done}，失败 ${failed}")
+            let _ = std.sys.Stdio.eprintln("批量转换完成：成功 ${done} 个，失败 ${failed} 个。输出目录：${out_root}")
             return if failed == 0 { 0 } else { 1 }
         }
 
-        let final_out: str = if cfg.output.is_empty() { default_output_for(cfg.input, cfg.format) } else { cfg.output.clone() }
-        match (try convert_one_file(cfg, final_out, parsed.one_sheet)) {
-            .Ok(stat) => {
-                let _ = std.sys.Stdio.eprintln("已转换：${cfg.input} -> ${final_out}（${stat.0} 个工作表，${stat.1} 行）")
-                0
+        // 单文件 CLI：按 -o 扩展名推断（若未显式给 -f）
+        let out_ext_final = out_ext.clone()
+        if parsed.target_ext.is_empty() && !cfg.output.is_empty() {
+            let oe = file_ext_lower(cfg.output)
+            if ext_to_target_index(oe) is .Some(oe_idx) { let _ = oe_idx; out_ext_final = oe }
+        }
+        let real_tidx = ext_to_target_index(out_ext_final) ?? 0u64
+        let opts = ConvOptions {
+            target_idx: real_tidx,
+            pages_spec: cfg.pages_spec,
+            one_sheet: parsed.one_sheet,
+            numbers: cfg.numbers,
+            header_style: cfg.header_style,
+            auto_width: cfg.auto_width,
+            bom: cfg.bom,
+            out_dir: "",
+            same_dir: true,
+        }
+        match (try convert_file_pure_blood(cfg.input, cfg.output, opts)) {
+            .Ok(res) => {
+                let paths = res.0
+                let out_p = if paths.len() > 0 { paths[0].clone() } else { cfg.output.clone() }
+                let _ = std.sys.Stdio.eprintln("已转换：${cfg.input} -> ${out_p}（${out_ext_final}）")
+                return 0
             },
             .Err(err) => {
                 let _ = std.sys.Stdio.eprintln("转换失败：${app_err_text(err)}")
-                1
+                return 1
             },
         }
     }

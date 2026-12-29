@@ -1,22 +1,21 @@
 #!/usr/bin/env bash
-# 构建 macOS 应用「PDF转Excel.app」：纯 Blood 单进程应用（pkg/ui + Metal + CoreText）
-# 直接以 Blood 二进制作为 CFBundleExecutable，只有一个进程、一个 Dock 图标。
+# 构建 macOS 应用「格式转换工具.app」：纯 Blood 单进程应用（7 种格式互转，不依赖第三方转换引擎）
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BUILD_DIR="$ROOT_DIR/macos/build"
-APP_NAME="PDF转Excel"
+APP_NAME="格式转换工具"
 APP_DIR="$ROOT_DIR/$APP_NAME.app"
 CONTENTS="$APP_DIR/Contents"
 
 export PATH="$HOME/.blood/bin:/opt/homebrew/bin:$PATH"
 
-echo "==> 1/3 编译 Blood 可执行文件（含原生 GUI、窗口拖放与转换引擎）"
+echo "==> 1/3 编译纯 Blood 多格式转换与原生 GUI 二进制"
 mkdir -p "$BUILD_DIR"
 cd "$ROOT_DIR"
 blood check
 blood test
-blood build pdf2excel.main -o "$BUILD_DIR/pdf2excel"
+blood build -o "$BUILD_DIR/pdf2excel"
 
 rm -rf "$APP_DIR"
 mkdir -p "$CONTENTS/MacOS" "$CONTENTS/Resources"
@@ -45,23 +44,23 @@ cat > "$CONTENTS/Info.plist" <<'PLIST'
     <key>CFBundleDevelopmentRegion</key>
     <string>zh_CN</string>
     <key>CFBundleDisplayName</key>
-    <string>PDF转Excel</string>
+    <string>格式转换工具</string>
     <key>CFBundleExecutable</key>
     <string>pdf2excel</string>
     <key>CFBundleIconFile</key>
     <string>AppIcon</string>
     <key>CFBundleIdentifier</key>
-    <string>com.blood.pdf2excel</string>
+    <string>com.blood.formatconverter</string>
     <key>CFBundleInfoDictionaryVersion</key>
     <string>6.0</string>
     <key>CFBundleName</key>
-    <string>PDF转Excel</string>
+    <string>格式转换工具</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>0.3.0</string>
+    <string>1.0.0</string>
     <key>CFBundleVersion</key>
-    <string>3</string>
+    <string>1</string>
     <key>LSApplicationCategoryType</key>
     <string>public.app-category.utilities</string>
     <key>LSMinimumSystemVersion</key>
@@ -76,24 +75,36 @@ cat > "$CONTENTS/Info.plist" <<'PLIST'
             <key>CFBundleTypeRole</key>
             <string>Viewer</string>
             <key>LSItemContentTypes</key>
+            <array><string>com.adobe.pdf</string></array>
+            <key>CFBundleTypeExtensions</key>
+            <array><string>pdf</string></array>
+        </dict>
+        <dict>
+            <key>CFBundleTypeName</key>
+            <string>Office &amp; Text Documents</string>
+            <key>CFBundleTypeRole</key>
+            <string>Viewer</string>
+            <key>LSItemContentTypes</key>
             <array>
-                <string>com.adobe.pdf</string>
+                <string>org.openxmlformats.wordprocessingml.document</string>
+                <string>org.openxmlformats.spreadsheetml.sheet</string>
+                <string>public.comma-separated-values-text</string>
+                <string>public.json</string>
+                <string>net.daringfireball.markdown</string>
+                <string>public.plain-text</string>
             </array>
             <key>CFBundleTypeExtensions</key>
-            <array>
-                <string>pdf</string>
-            </array>
+            <array><string>docx</string><string>xlsx</string><string>csv</string><string>json</string><string>md</string><string>txt</string></array>
         </dict>
     </array>
 </dict>
 </plist>
 PLIST
 
-echo "==> 3/3 Ad-hoc 签名"
+echo "==> 3/3 Ad-hoc 签名并注册 LaunchServices"
 codesign --force --sign - --timestamp=none "$CONTENTS/MacOS/pdf2excel"
 codesign --force --sign - --timestamp=none "$APP_DIR"
 codesign --verify --deep --strict "$APP_DIR"
-
 /System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/LaunchServices.framework/Versions/A/Support/lsregister -f "$APP_DIR" 2>/dev/null || true
 
 echo "完成：$APP_DIR"

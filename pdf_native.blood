@@ -1,0 +1,1026 @@
+namespace pdf2excel
+
+// 纯 Blood PDF 文本与表格提取器（不调用 pdftotext 等任何外部程序）。
+// 基于 Blood `pdf` 包解析对象与解压 Flate 流，自行实现 ToUnicode CMap、CID 双字节字体、
+// 单字节字体解码、文本矩阵位置跟踪以及视觉行/列聚类表格重建。
+
+struct PdfFontInfo {
+    two_byte: bool = false,
+    cmap: Map<u64, str> = Map.new<u64, str>(),
+    widths: Map<u64, f64> = Map.new<u64, f64>(),
+    default_width: f64 = 500.0,
+}
+
+struct PlacedSpan {
+    x: f64 = 0.0,
+    y: f64 = 0.0,
+    w: f64 = 0.0,
+    h: f64 = 12.0,
+    text: str = "",
+}
+
+struct PdfTextPage {
+    page_no: u64 = 0u64,
+    lines: Vec<Vec<str>> = [],
+    table: Vec<Vec<str>> = [],
+    plain: str = "",
+    word_count: u64 = 0u64,
+}
+
+struct PdfParsedDoc {
+    pages: Vec<PdfTextPage> = [],
+    page_count: u64 = 0u64,
+}
+
+fn pdf_span_slice(data: [u8], doc: pdf.Doc, sp: pdf.ByteSpan) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(sp.len)
+    pdf.push_span(mut out, data, doc.arena.pool(), doc.objstm_pool.view_of(), sp)
+    out.into_vec()
+}
+
+fn pdf_obj_name(data: [u8], doc: pdf.Doc, id: pdf.ObjId) -> str {
+    match pdf.arena_get(doc.arena, id) {
+        .Name(sp) => std.text.from_utf8_lossy(pdf_span_slice(data, doc, sp).view_of()),
+        _ => "",
+    }
+}
+
+fn pdf_dict_get(data: [u8], mut doc: pdf.Doc, dict_id: pdf.ObjId, key: str) -> Option<pdf.ObjId> fails { pdf.Error } {
+    let did = pdf.resolve_obj(data, mut doc, dict_id)?
+    match pdf.dict_get(data, doc.arena, doc.objstm_pool.view_of(), did, key) {
+        .Some(rid) => .Some(pdf.resolve_obj(data, mut doc, rid)?),
+        .None => .None,
+    }
+}
+
+fn pdf_dict_get_num(data: [u8], mut doc: pdf.Doc, dict_id: pdf.ObjId, key: str) -> Option<f64> fails { pdf.Error } {
+    let id_opt: Option<pdf.ObjId> = try { pdf_dict_get(data, mut doc, dict_id, key)? } catch { _ => .None }
+    match id_opt {
+        .Some(id) => match pdf.arena_get(doc.arena, id) {
+            .Int(v) => .Some(v.to_f64()),
+            .Real(sp) => .Some(std.num.parse_f64(std.text.from_utf8_lossy(pdf_span_slice(data, doc, sp).view_of())) ?? 0.0),
+            _ => .None,
+        },
+        .None => .None,
+    }
+}
+
+fn pdf_decode_stream(data: [u8], mut doc: pdf.Doc, id: pdf.ObjId) -> Vec<u8> fails { pdf.Error } {
+    let rid = pdf.resolve_obj(data, mut doc, id)?
+    match pdf.arena_get(doc.arena, rid) {
+        .Stream { dict: did, data_src: .Main, data_start, data_len } => {
+            if data_start + data_len > data.len() { return [] }
+            try { pdf.decode_stream_with_dict(data, doc.arena, doc.objstm_pool.view_of(), did, data[data_start..(data_start + data_len)], pdf.MAX_STREAM_DECODE)? } catch { _ => [] }
+        },
+        _ => [],
+    }
+}
+
+fn hex_val4(b: [u8]) -> u32 {
+    let v = 0u32
+    for c in b {
+        let d: u32 = if c >= 48u8 && c <= 57u8 { (c - 48u8).to_u32() }
+            else if c >= 97u8 && c <= 102u8 { (c - 97u8).to_u32() + 10u32 }
+            else if c >= 65u8 && c <= 70u8 { (c - 65u8).to_u32() + 10u32 }
+            else { 0u32 }
+        v = (v << 4) | d
+    }
+    v
+}
+
+fn hex_to_u64(bytes: [u8]) -> u64 {
+    let v = 0u64
+    for c in bytes {
+        let d: u64 = if c >= 48u8 && c <= 57u8 { (c - 48u8).to_u64() }
+            else if c >= 97u8 && c <= 102u8 { (c - 97u8).to_u64() + 10 }
+            else if c >= 65u8 && c <= 70u8 { (c - 65u8).to_u64() + 10 }
+            else { 0u64 }
+        v = (v << 4) | d
+    }
+    v
+}
+
+fn u64_to_hex_fixed(v_in: u64, width: u64) -> Vec<u8> {
+    let v: u64 = v_in
+    let rem: Vec<u8> = Vec.new<u8>()
+    if v == 0u64 { rem.push(48u8) }
+    while v > 0u64 {
+        let d = (v & 15u64).to_u8()
+        rem.push(if d < 10u8 { 48u8 + d } else { 65u8 + (d - 10u8) })
+        v >>= 4
+    }
+    while rem.len() < width { rem.push(48u8) }
+    let out: Vec<u8> = Vec.new<u8>()
+    let i = rem.len()
+    while i > 0u64 { i -= 1; out.push(rem[i]) }
+    out
+}
+
+fn utf16be_hex_to_utf8(h: [u8]) -> str {
+    let out = std.bytes.Bytes.new()
+    let i = 0u64
+    while i + 1 < h.len() {
+        let hi: u32 = 0
+        if i + 3 < h.len() {
+            hi = hex_val4(h[i..i+4])
+        } else {
+            hi = hex_to_u64(h[i..i+2]).to_u32() << 8
+        }
+        i += 4
+        let cp = hi
+        if hi >= 0xD800u32 && hi <= 0xDBFFu32 && i + 3 < h.len() {
+            let lo = hex_val4(h[i..i+4])
+            if lo >= 0xDC00u32 && lo <= 0xDFFFu32 {
+                cp = 0x10000u32 + ((hi - 0xD800u32) << 10) + (lo - 0xDC00u32)
+                i += 4
+            }
+        }
+        push_utf8_cp(cp, mut out)
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+fn extract_angle_groups(line: [u8]) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = Vec.new<Vec<u8>>()
+    let i = 0u64
+    while i < line.len() {
+        if line[i] == 60u8 && i + 1 < line.len() && line[i + 1] != 60u8 {
+            let start = i + 1
+            let e = start
+            while e < line.len() && line[e] != 62u8 { e += 1 }
+            let clean: Vec<u8> = Vec.new<u8>()
+            for c in line[start..e] {
+                if c != 32u8 && c != 10u8 && c != 13u8 && c != 9u8 { clean.push(c) }
+            }
+            out.push(clean)
+            i = e
+        }
+        i += 1
+    }
+    out
+}
+
+fn parse_tounicode_cmap(cmap_bytes: [u8]) -> (Map<u64, str>, bool) {
+    let cm = Map.new<u64, str>()
+    let text = std.text.from_utf8_lossy(cmap_bytes)
+    let two_byte = false
+
+    // 1) codespacerange 判断是否双字节编码
+    let cs_start = std.text.find(text, "begincodespacerange") ?? (1u64 << 60)
+    if cs_start < (1u64 << 59) {
+        let cs_end = std.text.find_from(text, "endcodespacerange", cs_start) ?? cs_start
+        if cs_end > cs_start {
+            let seg = std.bytes.of_str(text[cs_start..cs_end])
+            for g in extract_angle_groups(seg.view_of()) {
+                if g.len() == 4 && hex_to_u64(g.view_of()) > 255u64 { two_byte = true }
+            }
+        }
+    }
+
+    // 2) bfchar 块整体解析
+    let search_from = 0u64
+    loop {
+        let bpos = std.text.find_from(text, "beginbfchar", search_from) ?? (1u64 << 60)
+        if bpos >= (1u64 << 59) { break }
+        let epos = std.text.find_from(text, "endbfchar", bpos) ?? text.len()
+        if epos <= bpos + 10 { break }
+        let seg = std.bytes.of_str(text[bpos..epos])
+        let groups = extract_angle_groups(seg.view_of())
+        let i = 0u64
+        while i + 1 < groups.len() {
+            let src = hex_to_u64(groups[i].view_of())
+            let dst = utf16be_hex_to_utf8(groups[i + 1].view_of())
+            cm.insert(src, dst)
+            i += 2
+        }
+        search_from = epos + 9
+    }
+
+    // 3) bfrange 块按 token 顺序解析（支持跨行数组 [...]）
+    search_from = 0u64
+    loop {
+        let bpos = std.text.find_from(text, "beginbfrange", search_from) ?? (1u64 << 60)
+        if bpos >= (1u64 << 59) { break }
+        let epos = std.text.find_from(text, "endbfrange", bpos) ?? text.len()
+        if epos <= bpos + 11 { break }
+        let seg = text[bpos + 11..epos]
+        let tokens = cm_tokens(seg)
+        let ti = 0u64
+        while ti < tokens.len() {
+            if !tokens[ti].starts_with("<") { ti += 1; continue }
+            if ti + 2 >= tokens.len() { break }
+            let lo = hex_to_u64(hex_inner(tokens[ti]).view_of())
+            let hi = hex_to_u64(hex_inner(tokens[ti + 1]).view_of())
+            let third = tokens[ti + 2]
+            if hi < lo || hi - lo > 65535u64 { ti += 3; continue }
+            if third == "[" {
+                let k = 0u64
+                ti += 3
+                while ti < tokens.len() && tokens[ti] != "]" && k <= hi - lo {
+                    let dst_tok = tokens[ti]
+                    if dst_tok.starts_with("<") {
+                        cm.insert(lo + k, utf16be_hex_to_utf8(hex_inner(dst_tok).view_of()))
+                        k += 1
+                    }
+                    ti += 1
+                }
+                while ti < tokens.len() && tokens[ti] != "]" { ti += 1 }
+                ti += 1 // skip ']'
+            } else {
+                let base_hex = hex_inner(third)
+                let base_val = hex_to_u64(base_hex.view_of())
+                for k in 0..(hi - lo + 1) {
+                    let val = base_val + k
+                    let hex_str = u64_to_hex_fixed(val, base_hex.len())
+                    cm.insert(lo + k, utf16be_hex_to_utf8(hex_str.view_of()))
+                }
+                ti += 3
+            }
+        }
+        search_from = epos + 10
+    }
+    (cm, two_byte)
+}
+
+fn cm_tokens(seg: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    let b = std.bytes.of_str(seg)
+    let i = 0u64
+    while i < b.len() {
+        let c = b[i]
+        if c == 32u8 || c == 10u8 || c == 13u8 || c == 9u8 || c == 12u8 { i += 1; continue }
+        if c == 37u8 {
+            while i < b.len() && b[i] != 10u8 { i += 1 }
+            continue
+        }
+        if c == 91u8 { out.push("["); i += 1; continue }
+        if c == 93u8 { out.push("]"); i += 1; continue }
+        if c == 60u8 {
+            let start = i
+            while i < b.len() && b[i] != 62u8 { i += 1 }
+            if i < b.len() { i += 1 }
+            let raw = std.text.from_utf8_lossy(b[start..i])
+            // clean spaces inside hex
+            let clean = raw.replace(" ", "").replace("\n", "").replace("\r", "").replace("\t", "")
+            out.push(clean)
+            continue
+        }
+        i += 1
+    }
+    out
+}
+
+fn hex_inner(tok: str) -> Vec<u8> {
+    if tok.len() >= 2 && tok.starts_with("<") && tok.ends_with(">") {
+        return std.bytes.of_str(tok[1..tok.len()-1])
+    }
+    std.bytes.of_str(tok)
+}
+
+fn winansi_char(b: u8) -> str {
+    if b == 0u8 { return "" }
+    if b < 0x80u8 { return winansi_low(b) }
+    if b >= 0xA0u8 {
+        let bb = std.bytes.Bytes.new()
+        bb.push_byte(0xC0u8 | ((b >> 6) & 0x03u8))
+        bb.push_byte(0x80u8 | (b & 0x3Fu8))
+        return std.text.from_utf8_lossy(bb.view_of())
+    }
+    match b {
+        0x80u8 => "€", 0x82u8 => "‚", 0x83u8 => "ƒ", 0x84u8 => "„", 0x85u8 => "…",
+        0x86u8 => "†", 0x87u8 => "‡", 0x88u8 => "ˆ", 0x89u8 => "‰", 0x8Au8 => "Š",
+        0x8Bu8 => "‹", 0x8Cu8 => "Œ", 0x8Eu8 => "Ž", 0x91u8 => "‘", 0x92u8 => "’",
+        0x93u8 => "“", 0x94u8 => "”", 0x95u8 => "•", 0x96u8 => "–", 0x97u8 => "—",
+        0x98u8 => "˜", 0x99u8 => "™", 0x9Au8 => "š", 0x9Bu8 => "›", 0x9Cu8 => "œ",
+        0x9Eu8 => "ž", 0x9Fu8 => "Ÿ",
+        _ => "",
+    }
+}
+
+fn decode_bytes_with_font(bytes: [u8], f: PdfFontInfo) -> (str, Vec<u64>, Vec<u64>) {
+    // Returns (decoded_text, consumed_byte_offsets, code_values)
+    let out = std.bytes.Bytes.new()
+    let offs: Vec<u64> = Vec.new<u64>()
+    let codes: Vec<u64> = Vec.new<u64>()
+    let i = 0u64
+    while i < bytes.len() {
+        offs.push(i)
+        if f.two_byte && i + 1 < bytes.len() {
+            let code = ((bytes[i].to_u64()) << 8) | bytes[i + 1].to_u64()
+            let mapped = cm_lookup(f.cmap, code)
+            out.push_str(mapped)
+            codes.push(code)
+            i += 2
+        } else {
+            let code = bytes[i].to_u64()
+            let mapped = cm_lookup(f.cmap, code)
+            out.push_str(if !mapped.is_empty() { mapped } else { winansi_char(bytes[i]) })
+            codes.push(code)
+            i += 1
+        }
+    }
+    (std.text.from_utf8_lossy(out.view_of()), offs, codes)
+}
+
+fn winansi_low(b: u8) -> str {
+    let arr = std.bytes.Bytes.new()
+    arr.push_byte(b)
+    std.text.from_utf8_lossy(arr.view_of())
+}
+
+fn cm_lookup(cm: Map<u64, str>, code: u64) -> str {
+    cm.get(code) ?? ""
+}
+
+fn parse_font_widths(data: [u8], mut doc: pdf.Doc, fdict: pdf.ObjId) -> (Map<u64, f64>, f64) fails { pdf.Error } {
+    let widths = Map.new<u64, f64>()
+    let def_w = 500.0
+    
+    let dw_opt: Option<f64> = try { pdf_dict_get_num(data, mut doc, fdict, "MissingWidth")? } catch { _ => .None }
+    if dw_opt is .Some(v) { def_w = v }
+    let dw_cid_opt: Option<f64> = try { pdf_dict_get_num(data, mut doc, fdict, "DW")? } catch { _ => .None }
+    if dw_cid_opt is .Some(v) { def_w = v }
+
+    // Simple font /Widths array with /FirstChar
+    let w_opt: Option<pdf.ObjId> = try { pdf_dict_get(data, mut doc, fdict, "Widths")? } catch { _ => .None }
+    if w_opt is .Some(wid) {
+        if pdf.arena_get(doc.arena, wid) is .Array { start, len } {
+            let fc_opt: Option<f64> = try { pdf_dict_get_num(data, mut doc, fdict, "FirstChar")? } catch { _ => .None }
+            let first_c = 0u64
+            if fc_opt is .Some(v) { first_c = v.to_u64() }
+            for k in 0..len.to_u64() {
+                let item = doc.arena.items()[start.to_u64() + k]
+                match pdf.arena_get(doc.arena, item) {
+                    .Int(v) => widths.insert(first_c + k, v.to_f64()),
+                    .Real(sp) => widths.insert(first_c + k, std.num.parse_f64(std.text.from_utf8_lossy(pdf_span_slice(data, doc, sp).view_of())) ?? def_w),
+                    _ => {},
+                }
+            }
+        }
+    }
+
+    // CIDFont descendant /W array: [c [w1 w2 ...] c_start c_end w ...]
+    let desc_opt: Option<pdf.ObjId> = try { pdf_dict_get(data, mut doc, fdict, "DescendantFonts")? } catch { _ => .None }
+    if desc_opt is .Some(did) {
+        if pdf.arena_get(doc.arena, did) is .Array { start, len } {
+            if len > 0 {
+                let first_cid_id = doc.arena.items()[start.to_u64()]
+                let cid_font_id = pdf.resolve_obj(data, mut doc, first_cid_id)?
+                let cid_w_opt: Option<pdf.ObjId> = try { pdf_dict_get(data, mut doc, cid_font_id, "W")? } catch { _ => .None }
+                if cid_w_opt is .Some(cwid) {
+                    if pdf.arena_get(doc.arena, cwid) is .Array { start: ws, len: wl } {
+                        let arena_slice = doc.arena.items()
+                        let items = arena_slice[ws.to_u64()..(ws + wl).to_u64()]
+                        let idx = 0u64
+                        while idx < wl.to_u64() {
+                            let first_item = pdf.arena_get(doc.arena, items[idx])
+                            if first_item is .Int(c1) {
+                                if idx + 1 < wl.to_u64() {
+                                    match pdf.arena_get(doc.arena, items[idx + 1]) {
+                                        .Array { start: as, len: al } => {
+                                            for j in 0..al.to_u64() {
+                                                let wv = match pdf.arena_get(doc.arena, doc.arena.items()[as.to_u64() + j]) {
+                                                    .Int(w) => w.to_f64(),
+                                                    _ => def_w,
+                                                }
+                                                widths.insert(c1.to_u64() + j, wv)
+                                            }
+                                            idx += 2
+                                        },
+                                        _ => {
+                                            if idx + 2 < wl.to_u64() {
+                                                let c2 = match pdf.arena_get(doc.arena, items[idx + 1]) { .Int(v) => v.to_u64(), _ => c1.to_u64() }
+                                                let wv = match pdf.arena_get(doc.arena, items[idx + 2]) { .Int(v) => v.to_f64(), _ => def_w }
+                                                for c in c1.to_u64()..(c2 + 1) {
+                                                    if c2 >= c1.to_u64() && c2 - c1.to_u64() < 65536 { widths.insert(c, wv) }
+                                                }
+                                            }
+                                            idx += 3
+                                        },
+                                    }
+                                } else { break }
+                            } else { idx += 1 }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    (widths, def_w)
+}
+
+fn load_font_from_dict(data: [u8], mut doc: pdf.Doc, fdict: pdf.ObjId) -> PdfFontInfo fails { pdf.Error } {
+    let tuid_opt: Option<pdf.ObjId> = try { pdf_dict_get(data, mut doc, fdict, "ToUnicode")? } catch { _ => .None }
+    let (cmap, two_byte) = match tuid_opt {
+        .Some(tuid) => {
+            let cb = pdf_decode_stream(data, mut doc, tuid)?
+            parse_tounicode_cmap(cb.view_of())
+        },
+        .None => (Map.new<u64, str>(), false),
+    }
+    let stid_opt: Option<pdf.ObjId> = try { pdf_dict_get(data, mut doc, fdict, "Subtype")? } catch { _ => .None }
+    let subtype = match stid_opt {
+        .Some(stid) => pdf_obj_name(data, doc, stid),
+        .None => "",
+    }
+    let is_type0 = subtype == "Type0"
+    let (wmap, dw) = parse_font_widths(data, mut doc, fdict)?
+    PdfFontInfo {
+        two_byte: is_type0 || two_byte,
+        cmap: cmap,
+        widths: wmap,
+        default_width: if is_type0 && dw == 500.0 { 1000.0 } else { dw },
+    }
+}
+
+fn font_glyph_width(f: PdfFontInfo, code: u64) -> f64 {
+    f.widths.get(code) ?? f.default_width
+}
+
+// ==================== PDF 内容流解析（操作符栈状态机） ====================
+
+enum PdfTokKind {
+    Num(f64),
+    Str(Vec<u8>),
+    Hex(Vec<u8>),
+    Name(str),
+    Kw(str),
+    LBrack,
+    RBrack,
+    Other,
+}
+
+struct PdfTok {
+    kind: PdfTokKind,
+}
+
+fn tok_is_kw(t: PdfTok, s: str) -> bool {
+    match t.kind {
+        .Kw(k) => k == s,
+        _ => false,
+    }
+}
+
+fn decode_pdf_literal(raw: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    let i = 0u64
+    while i < raw.len() {
+        let b = raw[i]
+        if b != 92u8 {
+            out.push_byte(b)
+            i += 1
+            continue
+        }
+        i += 1
+        if i >= raw.len() { break }
+        let esc = raw[i]
+        i += 1
+        match esc {
+            110u8 => out.push_byte(10u8),
+            114u8 => out.push_byte(13u8),
+            116u8 => out.push_byte(9u8),
+            98u8 => out.push_byte(8u8),
+            102u8 => out.push_byte(12u8),
+            40u8 => out.push_byte(40u8),
+            41u8 => out.push_byte(41u8),
+            92u8 => out.push_byte(92u8),
+            13u8 => { if i < raw.len() && raw[i] == 10u8 { i += 1 } },
+            10u8 => {},
+            b if b >= 48u8 && b <= 55u8 => {
+                let v = (esc - 48u8).to_u64()
+                let cnt = 1
+                while cnt < 3u64 && i < raw.len() && raw[i] >= 48u8 && raw[i] <= 55u8 {
+                    v = v * 8u64 + (raw[i] - 48u8).to_u64()
+                    i += 1
+                    cnt += 1
+                }
+                out.push_byte(v.to_u8())
+            },
+            _ => out.push_byte(esc),
+        }
+    }
+    out.into_vec()
+}
+
+fn decode_pdf_hex(raw: [u8]) -> Vec<u8> {
+    let clean: Vec<u8> = Vec.new<u8>()
+    for c in raw {
+        if c != 32u8 && c != 10u8 && c != 13u8 && c != 9u8 { clean.push(c) }
+    }
+    if clean.len() % 2 == 1 { clean.push(48u8) }
+    let out = std.bytes.Bytes.new()
+    let i = 0u64
+    while i + 1 < clean.len() {
+        let v = hex_val4(clean[i..i+2])
+        out.push_byte(v.to_u8())
+        i += 2
+    }
+    out.into_vec()
+}
+
+struct Tokenizer {
+    src: [u8],
+    pos: u64 = 0u64,
+}
+
+fn is_pdf_delim(b: u8) -> bool {
+    b == 40u8 || b == 41u8 || b == 60u8 || b == 62u8 || b == 91u8 || b == 93u8 || b == 123u8 || b == 125u8 || b == 47u8 || b == 37u8
+}
+
+fn is_pdf_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 12u8 || b == 0u8
+}
+
+fn next_pdf_token(mut t: Tokenizer) -> PdfTok {
+    while t.pos < t.src.len() {
+        let b = t.src[t.pos]
+        if is_pdf_ws(b) { t.pos += 1; continue }
+        if b == 37u8 { // comment
+            while t.pos < t.src.len() && t.src[t.pos] != 10u8 && t.src[t.pos] != 13u8 { t.pos += 1 }
+            continue
+        }
+        break
+    }
+    if t.pos >= t.src.len() { return PdfTok { kind: .Kw("__eof__") } }
+    let b = t.src[t.pos]
+    if b == 40u8 { // literal string
+        t.pos += 1
+        let start = t.pos
+        let depth: u64 = 1
+        let out_raw = std.bytes.Bytes.new()
+        let seg_start = start
+        let d = depth
+        while t.pos < t.src.len() && d > 0 {
+            let c = t.src[t.pos]
+            if c == 92u8 {
+                out_raw.push_bytes(t.src[seg_start..t.pos])
+                out_raw.push_byte(c)
+                if t.pos + 1 < t.src.len() { out_raw.push_byte(t.src[t.pos + 1]); t.pos += 2 }
+                else { t.pos += 1 }
+                seg_start = t.pos
+                continue
+            }
+            if c == 40u8 { d += 1 }
+            else if c == 41u8 {
+                d -= 1
+                if d == 0 { break }
+            }
+            t.pos += 1
+        }
+        out_raw.push_bytes(t.src[seg_start..t.pos])
+        if t.pos < t.src.len() { t.pos += 1 } // skip ')'
+        return PdfTok { kind: .Str(out_raw.into_vec()) }
+    }
+    if b == 60u8 {
+        if t.pos + 1 < t.src.len() && t.src[t.pos + 1] == 60u8 { t.pos += 2; return PdfTok { kind: .Kw("<<") } }
+        t.pos += 1
+        let start = t.pos
+        while t.pos < t.src.len() && t.src[t.pos] != 62u8 { t.pos += 1 }
+        let raw = t.src[start..t.pos].to_vec()
+        if t.pos < t.src.len() { t.pos += 1 }
+        return PdfTok { kind: .Hex(raw) }
+    }
+    if b == 62u8 && t.pos + 1 < t.src.len() && t.src[t.pos + 1] == 62u8 { t.pos += 2; return PdfTok { kind: .Kw(">>") } }
+    if b == 91u8 { t.pos += 1; return PdfTok { kind: .LBrack } }
+    if b == 93u8 { t.pos += 1; return PdfTok { kind: .RBrack } }
+    if b == 47u8 { // name
+        t.pos += 1
+        let start = t.pos
+        while t.pos < t.src.len() && !is_pdf_ws(t.src[t.pos]) && !is_pdf_delim(t.src[t.pos]) { t.pos += 1 }
+        let raw = t.src[start..t.pos]
+        // decode #XX
+        let name_bytes = std.bytes.Bytes.new()
+        let ni = 0u64
+        while ni < raw.len() {
+            if raw[ni] == 35u8 && ni + 2 < raw.len() {
+                name_bytes.push_byte(hex_val4(raw[ni+1..ni+3]).to_u8())
+                ni += 3
+            } else {
+                name_bytes.push_byte(raw[ni])
+                ni += 1
+            }
+        }
+        return PdfTok { kind: .Name(std.text.from_utf8_lossy(name_bytes.view_of())) }
+    }
+    let start = t.pos
+    while t.pos < t.src.len() && !is_pdf_ws(t.src[t.pos]) && !is_pdf_delim(t.src[t.pos]) { t.pos += 1 }
+    if t.pos == start { t.pos += 1; return PdfTok { kind: .Other } }
+    let word = std.text.from_utf8_lossy(t.src[start..t.pos])
+    let num_res: Result<f64, std.Malformed> = try std.num.parse_f64(word)
+    match num_res {
+        .Ok(v) => PdfTok { kind: .Num(v) },
+        .Err(_) => PdfTok { kind: .Kw(word) },
+    }
+}
+
+struct MState {
+    font_name: str = "",
+    font_size: f64 = 12.0,
+    tm_a: f64 = 1.0, tm_b: f64 = 0.0, tm_c: f64 = 0.0, tm_d: f64 = 1.0, tm_e: f64 = 0.0, tm_f: f64 = 0.0,
+    tlm_e: f64 = 0.0, tlm_f: f64 = 0.0,
+    leading: f64 = 14.0,
+    char_spacing: f64 = 0.0,
+    word_spacing: f64 = 0.0,
+    horiz_scale: f64 = 1.0,
+}
+
+fn emit_pdf_text_bytes(bytes: [u8], move st: MState, page_height: f64, fonts: Map<str, PdfFontInfo>, mut spans: Vec<PlacedSpan>) -> MState {
+    let font = fonts.get(st.font_name) ?? PdfFontInfo {}
+    let (txt, _, codes) = decode_bytes_with_font(bytes, font)
+    if txt.is_empty() { return st }
+    let w_text = 0.0
+    for c in codes { w_text += font_glyph_width(font, c) }
+    let size = if abs_f64(st.font_size) < 0.001 { 12.0 } else { st.font_size }
+    let adv = (w_text * (size / 1000.0) + (st.char_spacing + st.word_spacing) * codes.len().to_f64()) * st.horiz_scale
+    let cur_x = st.tm_e
+    let cur_y = st.tm_f
+    // Convert bottom-left origin to top-left coordinate (matching WordBox convention)
+    let top_y = page_height - cur_y - size * 0.82
+    spans.push(PlacedSpan {
+        x: cur_x,
+        y: top_y,
+        w: std.num.max(adv * size / (size), 1.0),
+        h: abs_f64(size),
+        text: txt,
+    })
+    // Advance text matrix horizontally by adv
+    let new_e = st.tm_e + st.tm_a * adv
+    let new_f = st.tm_f + st.tm_b * adv
+    st.tm_e = new_e
+    st.tm_f = new_f
+    st
+}
+
+fn abs_f64_ext(x: f64) -> f64 { if x < 0.0 { 0.0 - x } else { x } }
+
+fn extract_page_spans(content: [u8], page_height: f64, fonts: Map<str, PdfFontInfo>) -> Vec<PlacedSpan> {
+    let spans: Vec<PlacedSpan> = Vec.new<PlacedSpan>()
+    let st = MState {}
+    let stack: Vec<PdfTok> = Vec.new<PdfTok>()
+    let t = Tokenizer { src: content, pos: 0u64 }
+    loop {
+        let tok = next_pdf_token(mut t)
+        let is_eof = match tok.kind { .Kw(k) => k == "__eof__", _ => false }
+        if is_eof { break }
+        if tok.kind is .Kw(k) {
+            // Operator
+            if k == "BT" {
+                st.tm_a = 1.0; st.tm_b = 0.0; st.tm_c = 0.0; st.tm_d = 1.0; st.tm_e = 0.0; st.tm_f = 0.0
+                st.tlm_e = 0.0; st.tlm_f = 0.0
+            } else if k == "ET" {
+                // end text
+            } else if k == "Tf" {
+                if stack.len() >= 2 {
+                    if stack[stack.len() - 1].kind is .Num(sz) {
+                        st.font_size = if abs_f64(sz) < 0.001 { 12.0 } else { sz }
+                    }
+                    if stack[stack.len() - 2].kind is .Name(fn_name) {
+                        st.font_name = fn_name.clone()
+                    }
+                }
+            } else if k == "Td" {
+                if stack.len() >= 2 {
+                    let tx = match stack[stack.len() - 2].kind { .Num(v) => v, _ => 0.0 }
+                    let ty = match stack[stack.len() - 1].kind { .Num(v) => v, _ => 0.0 }
+                    st.tlm_e += st.tm_a * tx + st.tm_c * ty
+                    st.tlm_f += st.tm_b * tx + st.tm_d * ty
+                    st.tm_e = st.tlm_e
+                    st.tm_f = st.tlm_f
+                }
+            } else if k == "TD" {
+                if stack.len() >= 2 {
+                    let tx = match stack[stack.len() - 2].kind { .Num(v) => v, _ => 0.0 }
+                    let ty = match stack[stack.len() - 1].kind { .Num(v) => v, _ => 0.0 }
+                    st.leading = 0.0 - ty
+                    st.tlm_e += st.tm_a * tx + st.tm_c * ty
+                    st.tlm_f += st.tm_b * tx + st.tm_d * ty
+                    st.tm_e = st.tlm_e
+                    st.tm_f = st.tlm_f
+                }
+            } else if k == "Tm" {
+                if stack.len() >= 6 {
+                    st.tm_a = match stack[stack.len() - 6].kind { .Num(v) => v, _ => 1.0 }
+                    st.tm_b = match stack[stack.len() - 5].kind { .Num(v) => v, _ => 0.0 }
+                    st.tm_c = match stack[stack.len() - 4].kind { .Num(v) => v, _ => 0.0 }
+                    st.tm_d = match stack[stack.len() - 3].kind { .Num(v) => v, _ => 1.0 }
+                    st.tm_e = match stack[stack.len() - 2].kind { .Num(v) => v, _ => 0.0 }
+                    st.tm_f = match stack[stack.len() - 1].kind { .Num(v) => v, _ => 0.0 }
+                    st.tlm_e = st.tm_e
+                    st.tlm_f = st.tm_f
+                }
+            } else if k == "TL" {
+                if stack.len() >= 1 {
+                    if stack[stack.len() - 1].kind is .Num(v) { st.leading = v }
+                }
+            } else if k == "Tc" {
+                if stack.len() >= 1 { if stack[stack.len() - 1].kind is .Num(v) { st.char_spacing = v } }
+            } else if k == "Tw" {
+                if stack.len() >= 1 { if stack[stack.len() - 1].kind is .Num(v) { st.word_spacing = v } }
+            } else if k == "Tz" {
+                if stack.len() >= 1 { if stack[stack.len() - 1].kind is .Num(v) { st.horiz_scale = v / 100.0 } }
+            } else if k == "T*" {
+                st.tlm_f -= st.leading * st.tm_d
+                st.tm_e = st.tlm_e
+                st.tm_f = st.tlm_f
+            } else if k == "'" {
+                st.tlm_f -= st.leading * st.tm_d
+                st.tm_e = st.tlm_e
+                st.tm_f = st.tlm_f
+                if stack.len() >= 1 {
+                    match stack[stack.len() - 1].kind {
+                        .Str(b) => st = emit_pdf_text_bytes(b.view_of(), move st, page_height, fonts, mut spans),
+                        _ => {},
+                    }
+                }
+            } else if k == "Tj" {
+                if stack.len() >= 1 {
+                    match stack[stack.len() - 1].kind {
+                        .Str(b) => st = emit_pdf_text_bytes(b.view_of(), move st, page_height, fonts, mut spans),
+                        .Hex(b) => {
+                            let hb = decode_pdf_hex(b.view_of())
+                            st = emit_pdf_text_bytes(hb.view_of(), move st, page_height, fonts, mut spans)
+                        },
+                        _ => {},
+                    }
+                }
+            } else if k == "TJ" {
+                // Concatenate array strings with spacing corrections
+                // Find matching LBrack from top
+                let li = stack.len()
+                while li > 0 {
+                    li -= 1
+                    match stack[li].kind {
+                        .LBrack => break,
+                        _ => {},
+                    }
+                }
+                if li < stack.len() {
+                    let buf = std.bytes.Bytes.new()
+                    for j in li + 1..stack.len() {
+                        match stack[j].kind {
+                            .Str(b) => buf.push_bytes(b.view_of()),
+                            .Hex(b) => { let hb = decode_pdf_hex(b.view_of()); buf.push_bytes(hb.view_of()) },
+                            .Num(v) => { if v < -150.0 { buf.push_byte(32u8) } },
+                            _ => {},
+                        }
+                    }
+                    st = emit_pdf_text_bytes(buf.view_of(), move st, page_height, fonts, mut spans)
+                }
+            } else if k == "cm" {
+                // CTM scaling for text placement not tracked in full, usually identity for text
+            }
+            stack.clear()
+        } else {
+            stack.push(tok)
+        }
+    }
+    spans
+}
+
+fn flush_span_line(items_in: [PlacedSpan]) -> (Vec<str>, Vec<str>) {
+    let items = items_in.to_vec()
+    if items.is_empty() { return ([], []) }
+    items.sort_by { (a: PlacedSpan, b: PlacedSpan) -> Ordering => if a.x < b.x { .Less } else if a.x > b.x { .Greater } else { .Equal } }
+    let line_parts: Vec<str> = Vec.new<str>()
+    let line_cells: Vec<str> = Vec.new<str>()
+    let cur_text = std.text.with_capacity(64)
+    let cell_text = std.text.with_capacity(64)
+    let last_x1 = 0.0
+    for idx in 0..items.len() {
+        let it = items[idx]
+        let n_chars = std.text.str_width(it.text)
+        let cw = if n_chars > 0u64 { it.w / n_chars.to_f64() } else { 6.0 }
+        if idx == 0u64 {
+            cur_text.push(it.text)
+            cell_text.push(it.text)
+        } else {
+            let gap = it.x - last_x1
+            let thr = std.num.max(4.5, cw * 1.15)
+            if gap > thr {
+                line_parts.push(cur_text.clone())
+                line_cells.push(trim_text(cell_text.clone()))
+                cur_text.clear()
+                cell_text.clear()
+                cur_text.push(it.text)
+                cell_text.push(it.text)
+            } else {
+                if gap > cw * 0.35 { cur_text.push(" ") }
+                cur_text.push(it.text)
+                cell_text.push(it.text)
+            }
+        }
+        last_x1 = it.x + it.w
+    }
+    if !cur_text.is_empty() {
+        line_parts.push(cur_text.clone())
+        line_cells.push(trim_text(cell_text.clone()))
+    }
+    (line_parts, line_cells)
+}
+
+fn spans_to_lines_and_table(spans: [PlacedSpan]) -> (Vec<Vec<str>>, Vec<Vec<str>>, str) {
+    let sorted: Vec<PlacedSpan> = spans.to_vec()
+    sorted.sort_by { (a: PlacedSpan, b: PlacedSpan) -> Ordering =>
+        if abs_f64(a.y - b.y) > 2.5 {
+            if a.y < b.y { .Less } else { .Greater }
+        } else if a.x < b.x { .Less } else if a.x > b.x { .Greater } else { .Equal }
+    }
+    let all_rows: Vec<Vec<str>> = Vec.new<Vec<str>>()
+    let plain_lines: Vec<str> = Vec.new<str>()
+    let cur: Vec<PlacedSpan> = Vec.new<PlacedSpan>()
+    let cy = 0.0
+
+    for idx in 0..sorted.len() {
+        let s = sorted[idx].clone()
+        if cur.is_empty() {
+            cur.push(s.clone())
+            cy = s.y
+        } else {
+            let tol = std.num.max(2.5, std.num.min(cur[0].h, s.h) * 0.55)
+            if abs_f64(s.y - cy) <= tol {
+                cur.push(s.clone())
+            } else {
+                let (parts, cells) = flush_span_line(cur.view_of())
+                let non_empty = parts.filter { p => !p.trim().is_empty() }
+                if !non_empty.is_empty() { plain_lines.push(std.text.join(non_empty, "   ")) }
+                all_rows.push(cells)
+                cur.clear()
+                cur.push(s.clone())
+                cy = s.y
+            }
+        }
+    }
+    if !cur.is_empty() {
+        let (parts, cells) = flush_span_line(cur.view_of())
+        let non_empty = parts.filter { p => !p.trim().is_empty() }
+        if !non_empty.is_empty() { plain_lines.push(std.text.join(non_empty, "   ")) }
+        all_rows.push(cells)
+    }
+
+    let wb: Vec<WordBox> = Vec.new<WordBox>()
+    for s in sorted {
+        if s.text.trim().is_empty() { continue }
+        wb.push(WordBox { page: 0u64, block: 0u64, line: 0u64, x: s.x, y: s.y, w: s.w, h: s.h, text: s.text.clone() })
+    }
+    let tbl = words_to_table(wb.view_of())
+    (all_rows, tbl, std.text.join(plain_lines, "\n"))
+}
+
+fn pdf_page_media_height(data: [u8], doc: pdf.Doc, page: pdf.PageInfo) -> f64 {
+    let ids: [Option<pdf.ObjId>; 2] = [page.inh_cropbox, page.inh_mediabox]
+    for oid in ids {
+        if oid is .Some(id) {
+            if pdf.arena_get(doc.arena, id) is .Array { start, len } {
+                if len >= 4u32 {
+                    let y1 = pdf_arr_f64(data, doc, doc.arena.items()[start.to_u64() + 3u64])
+                    let y0 = pdf_arr_f64(data, doc, doc.arena.items()[start.to_u64() + 1u64])
+                    let h = y1 - y0
+                    if h > 10.0 { return h }
+                }
+            }
+        }
+    }
+    842.0
+}
+
+fn pdf_arr_f64(data: [u8], doc: pdf.Doc, id: pdf.ObjId) -> f64 {
+    match pdf.arena_get(doc.arena, id) {
+        .Int(v) => v.to_f64(),
+        .Real(sp) => std.num.parse_f64(std.text.from_utf8_lossy(pdf_span_slice(data, doc, sp).view_of())) ?? 0.0,
+        _ => 0.0,
+    }
+}
+
+fn collect_fonts_for_page(data: [u8], mut doc: pdf.Doc, page_dict_id: pdf.ObjId, mut fonts: Map<str, PdfFontInfo>) fails { AppError } {
+    let pdid = pdf.resolve_obj(data, mut doc, page_dict_id)? catch { e => fail AppError.Pdf { path: "", msg: "解析页字典失败" } }
+    let res_opt = pdf_dict_get(data, mut doc, pdid, "Resources") catch { e => fail AppError.Pdf { path: "", msg: "解析字体资源失败" } }
+    let .Some(res_id) = res_opt else { return }
+    let font_dict_opt = pdf_dict_get(data, mut doc, res_id, "Font") catch { e => fail AppError.Pdf { path: "", msg: "解析字体字典失败" } }
+    let .Some(fdid) = font_dict_opt else { return }
+    let fd_res = pdf.resolve_obj(data, mut doc, fdid) catch { e => fail AppError.Pdf { path: "", msg: "解析字体引用失败" } }
+    if pdf.arena_get(doc.arena, fd_res) is .Dict { start, len } {
+        for i in 0..len.to_u64() {
+            let entry = doc.arena.entries()[start.to_u64() + i]
+            let key_str = std.text.from_utf8_lossy(pdf_span_slice(data, doc, entry.key).view_of())
+            let finfo = load_font_from_dict(data, mut doc, entry.val) catch { _ => continue }
+            fonts.insert(key_str, finfo)
+        }
+    }
+}
+
+fn page_content_stream(data: [u8], mut doc: pdf.Doc, page_dict_id: pdf.ObjId) -> Vec<u8> fails { AppError } {
+    let pdid = pdf.resolve_obj(data, mut doc, page_dict_id) catch { e => fail AppError.Pdf { path: "", msg: "读取页面内容失败" } }
+    let c_opt = pdf_dict_get(data, mut doc, pdid, "Contents") catch { e => fail AppError.Pdf { path: "", msg: "读取页面内容失败" } }
+    let .Some(cid) = c_opt else { return [] }
+    let out = std.bytes.Bytes.new()
+    match pdf.arena_get(doc.arena, cid) {
+        .Array { start, len } => {
+            for i in 0..len.to_u64() {
+                let item = doc.arena.items()[start.to_u64() + i]
+                let decoded = pdf_decode_stream(data, mut doc, item) catch { _ => continue }
+                out.push_bytes(decoded.view_of())
+                out.push_byte(10u8)
+            }
+        },
+        _ => {
+            let decoded = pdf_decode_stream(data, mut doc, cid) catch { _ => [] }
+            out.push_bytes(decoded.view_of())
+        },
+    }
+    out.into_vec()
+}
+
+/// 纯 Blood 提取 PDF 页面结构（支持中文 ToUnicode 与 CID 字体）。
+pub fn extract_pdf_native(data: [u8], pages_spec: str) -> PdfParsedDoc fails { AppError } {
+    if !native_looks_like_pdf(data) {
+        fail AppError.Pdf { path: "", msg: "输入文件不是有效的 PDF" }
+    }
+    let doc0 = pdf.parse_doc(data) catch { e => fail AppError.Pdf { path: "", msg: "PDF 交叉引用表解析失败" } }
+    let doc = doc0
+    let page_infos = pdf.collect_pages(data, mut doc) catch { e => fail AppError.Pdf { path: "", msg: "PDF 页面树解析失败（加密 PDF 暂不支持）" } }
+    let total = page_infos.len()
+    if total == 0u64 { fail AppError.Pdf { path: "", msg: "PDF 页数为 0" } }
+    let spec = pages_spec.trim()
+    let selected: Vec<u64> = Vec.new<u64>()
+    if spec.is_empty() {
+        for i in 0..total { selected.push(i) }
+    } else {
+        let parsed_sel = pdf.parse_page_spec(spec, total) catch { e => fail AppError.Pdf { path: "", msg: "页码范围无效：${pages_spec}" } }
+        for p in parsed_sel { selected.push(p) }
+    }
+    let out_pages: Vec<PdfTextPage> = Vec.new<PdfTextPage>()
+    for pg_idx in selected {
+        let pi = page_infos[pg_idx]
+        // Build an indirect ObjId for page dictionary via page.obj_num
+        let page_obj_id = pdf.get_obj(data, mut doc, pi.obj_num) catch { _ => continue }
+        let fonts = Map.new<str, PdfFontInfo>()
+        collect_fonts_for_page(data, mut doc, page_obj_id, mut fonts)?
+        let content = page_content_stream(data, mut doc, page_obj_id)?
+        let ph = pdf_page_media_height(data, doc, pi)
+        let spans = extract_page_spans(content.view_of(), ph, fonts)
+        let (line_rows, tbl, plain) = spans_to_lines_and_table(spans.view_of())
+        out_pages.push(PdfTextPage {
+            page_no: pg_idx + 1u64,
+            lines: line_rows,
+            table: tbl,
+            plain: plain,
+            word_count: spans.len(),
+        })
+    }
+    PdfParsedDoc { pages: out_pages, page_count: total }
+}
+
+/// 将纯 Blood PDF 解析结果转为统一文档模型（段落文本块为主；密集对齐行也可导出为表格 Sheet）。
+pub fn pdf_native_to_model(p: PdfParsedDoc, merge_pages: bool) -> DocModel {
+    let m = DocModel { title: "", blocks: [] }
+    for idx in 0..p.pages.len() {
+        let pg = p.pages[idx]
+        if !merge_pages && idx > 0u64 {
+            model_push_text(mut m, .Para, "—— 第 ${pg.page_no} 页 ——")
+        }
+        for line in pg.plain.split("\n") {
+            model_push_text(mut m, .Para, line)
+        }
+    }
+    m
+}
+
+pub fn pdf_native_to_sheets(p: PdfParsedDoc, one_sheet: bool, mode: u64) -> Vec<Sheet> {
+    let use_lines = mode == 1u64 // 文本行模式：每行作为一列
+    if one_sheet {
+        let rows: Vec<Vec<str>> = Vec.new<Vec<str>>()
+        let first_row: Vec<str> = if p.pages.len() > 0u64 && p.pages[0].table.len() > 0u64 { p.pages[0].table[0].clone() } else { [] }
+        for pi in 0..p.pages.len() {
+        let pg = p.pages[pi]
+            let src_rows = if use_lines { pg.lines } else { pg.table }
+            for ri in 0..src_rows.len() {
+            let r = src_rows[ri]
+                if pi > 0u64 && ri == 0u64 && !first_row.is_empty() && rows_equal_str(r.view_of(), first_row.view_of()) { continue }
+                if r.len() == 1u64 && r[0].trim().is_empty() { continue }
+                rows.push(r.clone())
+            }
+        }
+        return [Sheet { name: "Sheet1", rows: rows }]
+    }
+    let out: Vec<Sheet> = Vec.new<Sheet>()
+    for pg in p.pages {
+        let src_rows = if use_lines { pg.lines } else { pg.table }
+        out.push(Sheet { name: "Page_${pg.page_no}", rows: src_rows.clone() })
+    }
+    out
+}
+
+fn rows_equal_str(a: [str], b: [str]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if a[i] != b[i] { return false } }
+    true
+}
+
+fn native_looks_like_pdf(data: [u8]) -> bool {
+    if data.len() < 5u64 { return false }
+    let limit = std.num.min(1024u64, data.len() - 4u64)
+    for i in 0..limit {
+        if data[i] == 37u8 && data[i + 1] == 80u8 && data[i + 2] == 68u8 && data[i + 3] == 70u8 { return true }
+    }
+    false
+}

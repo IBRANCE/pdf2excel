@@ -1,244 +1,57 @@
 namespace pdf2excel
 
-/// GUI 后台任务调度与首页预览辅助（纯 Blood，不依赖外部语言运行时）。
+// GUI 纯 Blood 辅助工具（文件对话框路径处理、预览摘要格式化等）。
+
 pub fn sh_quote(s: str) -> str {
-    // 将单引号替换为 '\''，外层包单引号，保证路径中空格、引号、中文都安全。
-    let escaped = std.text.replace(s, "'", "'\\''")
-    std.text.concat("'", std.text.concat(escaped, "'"))
-}
-
-pub fn fs_exists(p: str) -> bool needs { std.sys.Fs } {
-    try { std.sys.Fs.exists(p)? } catch { _ => false }
-}
-
-pub fn read_text_or_empty(p: str) -> str needs { std.sys.Fs } {
-    try { std.sys.Fs.read_text(p)? } catch { _ => "" }
+    let out = std.text.with_capacity(s.len() + 2)
+    out.push("'")
+    for ch in s.chars() {
+        if ch == 39u32 { out.push("'\\''") } else { out.push_char(ch) }
+    }
+    out.push("'")
+    out
 }
 
 pub fn trim_text(s: str) -> str {
     std.text.trim_view(s).to_owned()
 }
 
-/// 构造调用本程序 CLI 的完整参数（不含程序名）。
-pub fn build_cli_args(
-    input: str,
-    out_path: str,
-    is_csv: bool,
-    mode_idx: u64,
-    pages: str,
-    password: str,
-    one_sheet: bool,
-    strings_only: bool,
-    header_style: bool,
-    auto_width: bool,
-    bom: bool,
-) -> Vec<str> {
-    let args: Vec<str> = Vec.new<str>()
-    args.push(input.clone())
-    args.push("-o")
-    args.push(out_path.clone())
-    if is_csv { args.push("--csv") }
-    args.push("--mode")
-    if mode_idx == 1u64 { args.push("tsv") }
-    else if mode_idx == 2u64 { args.push("layout") }
-    else if mode_idx == 3u64 { args.push("raw") }
-    else if mode_idx == 4u64 { args.push("pure") }
-    else { args.push("auto") }
-    let p = trim_text(pages)
-    if !p.is_empty() {
-        args.push("--pages")
-        args.push(p)
-    }
-    if !password.is_empty() {
-        args.push("--password")
-        args.push(password.clone())
-    }
-    if one_sheet { args.push("--one-sheet") } else { args.push("--split-sheets") }
-    if strings_only { args.push("--strings") }
-    if !header_style { args.push("--no-style") }
-    if !auto_width { args.push("--no-width") }
-    if !bom { args.push("--no-bom") }
-    args
+pub fn fs_exists(path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(path) ?? false
 }
 
-pub fn join_argv_shell(args: [str]) -> str {
+pub fn read_text_or_empty(path: str) -> str needs { std.sys.Fs } {
+    let r: Result<Vec<u8>, std.sys.IoError> = try std.sys.Fs.read(path)
+    match r { .Ok(v) => std.text.from_utf8_lossy(v.view_of()), .Err(_) => "" }
+}
+
+
+/// 生成文档模型在界面预览面板中的可读文本（显示前若干段落与表格前几行）。
+pub fn preview_text_from_model(m: DocModel, max_chars: u64) -> str {
     let out = std.bytes.Bytes.new()
-    for i in 0..args.len() {
-        if i > 0u64 { out.push_byte(32u8) }
-        out.push_str(sh_quote(args[i]))
+    if !m.title.is_empty() {
+        out.push_str("【标题】${m.title}\n\n")
     }
-    out.into_str_lossy()
-}
-
-/// 将参数以 NUL 分隔写入文件，由后台脚本读取为 argv，彻底避免特殊字符转义问题。
-pub fn write_nul_args(path: str, args: [str]) needs { std.sys.Fs } fails { AppError } {
-    let b = std.bytes.Bytes.new()
-    for a in args {
-        b.push_str(a.clone())
-        b.push_byte(0u8)
-    }
-    try { std.sys.Fs.write(path, b.into_vec())? } catch {
-        e => fail AppError.Io { path: path.clone(), msg: format_io_error(e) }
-    }
-}
-
-/// 启动一个完全脱离父进程的后台转换任务（立即返回，不阻塞 UI）。
-/// 目录布局：<workdir>/job.sh, args.bin, run.log, done, child.pid
-pub fn start_background_job(workdir: str, exe_path: str, cli_args: [str]) -> Result<(), str> needs { std.sys.Fs, std.sys.Process } {
-    let dir_created = try { std.sys.Fs.make_dir_all(workdir)? } catch { _ => { return .Err("无法创建任务目录：${workdir}") } }
-    let _ = dir_created
-    let full_args: Vec<str> = [exe_path.clone()]
-    for a in cli_args { full_args.push(a.clone()) }
-    write_nul_args("${workdir}/args.bin", full_args.view_of()) catch { e => return .Err(app_err_text(e)) }
-
-    // 用 python3 仅做 NUL 参数解码与 exec（macOS 自带 /usr/bin/python3），避免任何 shell 引号问题。
-    let script = """
-#!/bin/bash
-export PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:$$PATH"
-DIR="$$1"
-args=()
-while IFS= read -r -d '' a; do
-    args+=("$$a")
-done < "$$DIR/args.bin"
-"$${args[@]}" > "$$DIR/run.log" 2>&1
-echo $$? > "$$DIR/done"
-"""
-    try { std.sys.write_text("${workdir}/job.sh", script)? } catch { _ => return .Err("无法写入任务脚本") }
-    try { std.sys.write_text("${workdir}/run.log", "")? } catch { _ => {} }
-    let done_path = "${workdir}/done"
-    if fs_exists(done_path) {
-        try { std.sys.Fs.write(done_path, [])? } catch { _ => {} }
-        // 删除旧 done 文件
-        let rm_cmd = std.sys.command("/bin/rm")
-        std.sys.arg(mut rm_cmd, "-f")
-        std.sys.arg(mut rm_cmd, done_path.clone())
-        let _rm: Result<std.sys.Output, std.sys.IoError> = try std.sys.Process.run_status(rm_cmd)
-    }
-
-    // 用 sh -c 'nohup ... >/dev/null 2>&1 </dev/null &' 让外层立即返回。
-    let launch = "nohup /bin/sh ${sh_quote(std.text.concat(workdir, "/job.sh"))} ${sh_quote(workdir)} >/dev/null 2>&1 </dev/null &"
-    let cmd = std.sys.command("/bin/sh")
-    std.sys.arg(mut cmd, "-c")
-    std.sys.arg(mut cmd, launch)
-    let launched: Result<std.sys.Output, std.sys.IoError> = try std.sys.Process.run_status(cmd)
-    match launched {
-        .Ok(_) => .Ok(()),
-        .Err(_) => .Err("启动后台转换进程失败"),
-    }
-}
-
-/// 取消后台任务：杀掉 run.log 对应脚本及其派生的整个子进程树。
-pub fn cancel_background_job(workdir: str) needs { std.sys.Process } {
-    // 通过 pkill -P 递归终止子进程，再杀 job.sh 本身。
-    let kill_script = """
-DIR="$$1"
-for p in $$(pgrep -f "$$DIR/job.sh"); do
-    for c in $$(pgrep -P "$$p"); do
-        pkill -9 -P "$$c" 2>/dev/null
-        kill -9 "$$c" 2>/dev/null
-    done
-    kill -9 "$$p" 2>/dev/null
-done
-"""
-    let cmd = std.sys.command("/bin/sh")
-    std.sys.arg(mut cmd, "-c")
-    std.sys.arg(mut cmd, kill_script)
-    std.sys.arg(mut cmd, workdir.clone())
-    let _res: Result<std.sys.Output, std.sys.IoError> = try std.sys.Process.run_status(cmd)
-}
-
-/// 同步执行一个短小的外部命令（带 PATH），用于预览渲染与打开文件。
-pub fn run_shell_sync(shell_cmd: str, timeout_ms: u64) -> (i32, str) needs { std.sys.Process } {
-    let wrapped = "export PATH=\"/opt/homebrew/bin:/usr/local/bin:$$PATH\"; ${shell_cmd}"
-    var_cmd(wrapped, timeout_ms)
-}
-
-fn var_cmd(script: str, timeout_ms: u64) -> (i32, str) needs { std.sys.Process } {
-    let c = std.sys.command("/bin/sh")
-    std.sys.arg(mut c, "-c")
-    std.sys.arg(mut c, script.clone())
-    let _ = timeout_ms
-    match (try std.sys.Process.run_status(c)) {
-        .Ok(out) => {
-            let code: i32 = match out.status { .Code { code } => code.to_i32(), _ => 1i32 }
-            (code, out.stdout)
-        }
-        .Err(_) => (-1i32, ""),
-    }
-}
-
-
-/// 解析二进制 PPM (P6)：返回 (宽, 高, RGBA8 像素，按 max_side 等比缩小)。
-pub fn parse_ppm_rgba(data: [u8], max_side: u64) -> Option<(u64, u64, Vec<u8>)> {
-    if data.len() < 16u64 { return .None }
-    if data[0] != 80u8 || data[1] != 54u8 { return .None } // "P6"
-    let pos: u64 = 2u64
-    // 跳过空白并读 token（支持 # 注释行）
-    let mut_pos = skip_ws_impl(pos, data)
-    let w_end = token_end(mut_pos, data)
-    if w_end <= mut_pos { return .None }
-    let w = std.num.parse_u64(std.text.from_utf8_lossy(data[mut_pos..w_end])) ?? 0u64
-    let p2 = skip_ws_impl(w_end, data)
-    let h_end = token_end(p2, data)
-    if h_end <= p2 { return .None }
-    let h = std.num.parse_u64(std.text.from_utf8_lossy(data[p2..h_end])) ?? 0u64
-    let p3 = skip_ws_impl(h_end, data)
-    let m_end = token_end(p3, data)
-    if m_end <= p3 { return .None }
-    if (std.num.parse_u64(std.text.from_utf8_lossy(data[p3..m_end])) ?? 0u64) != 255u64 { return .None }
-    // maxval 后恰好一个空白字节
-    let pix_start = m_end + 1u64
-    if w == 0u64 || h == 0u64 || pix_start + w * h * 3u64 > data.len() { return .None }
-
-    let scale = 1u64
-    while w / scale > max_side || h / scale > max_side { scale += 1u64 }
-    let out_w = w / scale
-    let out_h = h / scale
-    if out_w == 0u64 || out_h == 0u64 { return .None }
-
-    let rgba: Vec<u8> = Vec.with_capacity(out_w * out_h * 4u64)
-    for y in 0..out_h {
-        for x in 0..out_w {
-            let src = pix_start + ((y * scale) * w + x * scale) * 3u64
-            rgba.push(data[src])
-            rgba.push(data[src + 1u64])
-            rgba.push(data[src + 2u64])
-            rgba.push(255u8)
+    let count = 0u64
+    for b in m.blocks {
+        if out.len() > max_chars { break }
+        if b.kind is .Table {
+            out.push_str("┌ 表格（${b.table.len()} 行）\n")
+            for ri in 0..std.num.min(8u64, b.table.len()) {
+                out.push_str("│ ")
+                for ci in 0..b.table[ri].len() {
+                    if ci > 0 { out.push_str("  |  ") }
+                    out.push_str(b.table[ri][ci])
+                }
+                out.push_byte(10u8)
+            }
+            out.push_str("└\n\n")
+        } else {
+            let prefix = match b.kind {
+                .Heading1 => "# ", .Heading2 => "## ", .Heading3 => "### ", .Bullet => "• ", _ => "",
+            }
+            out.push_str("${prefix}${b.text}\n")
         }
     }
-    .Some((out_w, out_h, rgba))
-}
-
-fn skip_ws_impl(at: u64, d: [u8]) -> u64 {
-    let i = at
-    loop {
-        if i >= d.len() { break i }
-        let c = d[i]
-        if c == 35u8 { // '#'
-            let j = skip_line(i, d)
-            i = j
-            continue
-        }
-        if c != 32u8 && c != 10u8 && c != 13u8 && c != 9u8 { break i }
-        i = i + 1u64
-    }
-}
-
-fn skip_line(at: u64, d: [u8]) -> u64 {
-    let i = at
-    loop {
-        if i >= d.len() { break i }
-        if d[i] == 10u8 { break i + 1u64 }
-        i = i + 1u64
-    }
-}
-
-fn token_end(at: u64, d: [u8]) -> u64 {
-    let i = at
-    loop {
-        if i >= d.len() { break i }
-        let c = d[i]
-        if c == 32u8 || c == 10u8 || c == 13u8 || c == 9u8 { break i }
-        i = i + 1u64
-    }
+    std.text.from_utf8_lossy(out.view_of())
 }

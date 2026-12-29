@@ -1,0 +1,658 @@
+namespace pdf2excel
+
+// 纯 Blood PDF 生成器：支持中文（TrueType 字体子集嵌入 + CIDFontType2 + ToUnicode CMap）、
+// 矢量表格边框与标题排版，Flate 压缩流由 std.compress.deflate 生成，不依赖任何外部工具。
+
+fn adler32_be_append(data: [u8], mut out: std.bytes.Bytes) {
+    let a: u32 = 1u32
+    let b: u32 = 0u32
+    for byte in data {
+        a = (a + byte.to_u32()) % 65521u32
+        b = (b + a) % 65521u32
+    }
+    out.push_u32_be((b << 16) | a)
+}
+
+fn zlib_deflate_bytes(raw: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(0x78u8)
+    out.push_byte(0x9Cu8)
+    let body = std.compress.deflate.deflate(raw)
+    out.push_bytes(body.view_of())
+    adler32_be_append(raw, mut out)
+    out.into_vec()
+}
+
+fn pdf_f1(v: f64) -> str {
+    // Format float with up to 2 decimal places, no trailing zeros mess
+    let scaled = (v * 100.0 + if v >= 0.0 { 0.5 } else { 0.0 - 0.5 }).to_i64()
+    let whole = scaled / 100
+    let frac = if scaled < 0 { 0 - scaled % 100 } else { scaled % 100 }
+    if frac == 0 { return "${whole}" }
+    if frac % 10 == 0 { return "${whole}.${frac / 10}" }
+    return "${whole}.${frac}"
+}
+
+// ==================== TrueType 子集构建 ====================
+
+struct TTFontCtx {
+    raw: Vec<u8>,
+    units_per_em: u64 = 1000u64,
+    num_hmetrics: u64 = 1u64,
+    num_glyphs: u64 = 1u64,
+    loca_fmt: u64 = 1u64,
+    head_off: u64 = 0u64,
+    hhea_off: u64 = 0u64,
+    hmtx_off: u64 = 0u64,
+    loca_off: u64 = 0u64,
+    glyf_off: u64 = 0u64,
+    cmap_off: u64 = 0u64,
+    cmap_sub4_off: u64 = 0u64,
+}
+
+fn be_u16(b: [u8], off: u64) -> u64 {
+    if off + 2 > b.len() { return 0u64 }
+    ((b[off].to_u64()) << 8) | b[off + 1].to_u64()
+}
+
+fn be_u32(b: [u8], off: u64) -> u64 {
+    if off + 4 > b.len() { return 0u64 }
+    ((b[off].to_u64()) << 24) | ((b[off + 1].to_u64()) << 16) | ((b[off + 2].to_u64()) << 8) | b[off + 3].to_u64()
+}
+
+fn load_tt_font_from_sys() -> Option<TTFontCtx> needs { std.sys.Fs } {
+    let candidates: [str] = [
+        "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
+        "/Library/Fonts/Arial Unicode.ttf",
+        "/System/Library/Fonts/Supplemental/NotoSansCJK-Regular.ttc",
+        "/System/Library/Fonts/STHeiti Light.ttc",
+        "/System/Library/Fonts/PingFang.ttc",
+    ]
+    for path in candidates {
+        if !(std.sys.Fs.exists(path) ?? false) { continue }
+        let raw_res: Result<Vec<u8>, std.sys.IoError> = try std.sys.Fs.read(path)
+        if raw_res is .Ok(vec_bytes) {
+            let ctx_opt = parse_tt_ctx(vec_bytes)
+            if ctx_opt.is_some() {
+                return ctx_opt
+            }
+        }
+    }
+    .None
+}
+
+fn parse_tt_ctx(move raw: Vec<u8>) -> Option<TTFontCtx> {
+    let raw_bytes = raw
+    if raw.len() < 12 { return .None }
+    let tag0 = be_u32(raw, 0)
+    let base_off = 0u64
+    if tag0 == 0x74746366u64 { // 'ttcf' collection -> take first font
+        base_off = be_u32(raw, 12)
+    } else if tag0 != 0x00010000u64 && tag0 != 0x4F54544Fu64 {
+        return .None
+    }
+    if base_off + 12 > raw.len() { return .None }
+    let num_tables = be_u16(raw, base_off + 4)
+    let head_o = 0u64; let hhea_o = 0u64; let hmtx_o = 0u64; let loca_o = 0u64; let glyf_o = 0u64; let cmap_o = 0u64
+    for i in 0..num_tables {
+        let off = base_off + 12u64 + i * 16u64
+        if off + 16 > raw.len() { break }
+        let tag = be_u32(raw, off)
+        let toff = be_u32(raw, off + 8)
+        if tag == 0x68656164u64 { head_o = toff }
+        if tag == 0x68686561u64 { hhea_o = toff }
+        if tag == 0x686D7478u64 { hmtx_o = toff }
+        if tag == 0x6C6F6361u64 { loca_o = toff }
+        if tag == 0x676C7966u64 { glyf_o = toff }
+        if tag == 0x636D6170u64 { cmap_o = toff }
+    }
+    if head_o == 0 || hhea_o == 0 || hmtx_o == 0 || loca_o == 0 || glyf_o == 0 || cmap_o == 0 { return .None }
+    let units = be_u16(raw, head_o + 18)
+    let loca_fmt = be_u16(raw, head_o + 50)
+    let num_hmetrics = be_u16(raw, hhea_o + 34)
+    // numGlyphs from maxp table
+    let maxp_o = 0u64
+    for i in 0..num_tables {
+        let off = base_off + 12u64 + i * 16u64
+        if be_u32(raw, off) == 0x6D617870u64 { maxp_o = be_u32(raw, off + 8); break }
+    }
+    let num_glyphs = if maxp_o > 0 { be_u16(raw, maxp_o + 4) } else { 65535u64 }
+
+    // Find format 4 or 12 cmap subtable
+    let cmap_sub = 0u64
+    let ncmap = be_u16(raw, cmap_o + 2)
+    for i in 0..ncmap {
+        let so = cmap_o + 4u64 + i * 8u64
+        let sub_off = cmap_o + be_u32(raw, so + 4)
+        let fmt = be_u16(raw, sub_off)
+        if fmt == 4u64 { cmap_sub = sub_off }
+        else if fmt == 12u64 && cmap_sub == 0u64 { cmap_sub = sub_off }
+    }
+    if cmap_sub == 0 { return .None }
+
+    .Some(TTFontCtx {
+        raw: raw.clone(),
+        units_per_em: units,
+        num_hmetrics: num_hmetrics,
+        num_glyphs: num_glyphs,
+        loca_fmt: loca_fmt,
+        head_off: head_o,
+        hhea_off: hhea_o,
+        hmtx_off: hmtx_o,
+        loca_off: loca_o,
+        glyf_off: glyf_o,
+        cmap_off: cmap_o,
+        cmap_sub4_off: cmap_sub,
+    })
+}
+
+fn tt_unicode_to_gid(tt: TTFontCtx, cp: u32) -> u64 {
+    let c = cp.to_u64()
+    let sub = tt.cmap_sub4_off
+    let fmt = be_u16(tt.raw, sub)
+    if fmt == 12u64 {
+        let nGroups = be_u32(tt.raw, sub + 12)
+        let lo = 0u64
+        let hi = nGroups
+        while lo < hi {
+            let mid = (lo + hi) / 2u64
+            let rec = sub + 16u64 + mid * 12u64
+            let start_cp = be_u32(tt.raw, rec)
+            let end_cp = be_u32(tt.raw, rec + 4)
+            if c < start_cp { hi = mid }
+            else if c > end_cp { lo = mid + 1u64 }
+            else { return be_u32(tt.raw, rec + 8) + (c - start_cp) }
+        }
+        return 0u64
+    }
+    if fmt == 4u64 && c <= 0xFFFFu64 {
+        let seg_count_x2 = be_u16(tt.raw, sub + 6)
+        let seg_count = seg_count_x2 / 2u64
+        let end_base = sub + 14u64
+        let start_base = end_base + seg_count_x2 + 2u64
+        let delta_base = start_base + seg_count_x2
+        let range_base = delta_base + seg_count_x2
+        for i in 0..seg_count {
+            let end_code = be_u16(tt.raw, end_base + i * 2u64)
+            if c <= end_code {
+                let start_code = be_u16(tt.raw, start_base + i * 2u64)
+                if c < start_code { return 0u64 }
+                let delta = be_u16(tt.raw, delta_base + i * 2u64)
+                let ro = be_u16(tt.raw, range_base + i * 2u64)
+                if ro == 0 { return (c + delta) & 0xFFFFu64 }
+                let glyph_off = range_base + i * 2u64 + ro + (c - start_code) * 2u64
+                let g = be_u16(tt.raw, glyph_off)
+                if g == 0 { return 0u64 }
+                return (g + delta) & 0xFFFFu64
+            }
+        }
+    }
+    0u64
+}
+
+fn tt_glyph_advance_1000(tt: TTFontCtx, gid: u64) -> u64 {
+    let adv_em = 500u64
+    let hmtx = tt.hmtx_off
+    if gid < tt.num_hmetrics {
+        adv_em = be_u16(tt.raw, hmtx + gid * 4u64)
+    } else if tt.num_hmetrics > 0 {
+        adv_em = be_u16(tt.raw, hmtx + (tt.num_hmetrics - 1u64) * 4u64)
+    }
+    if tt.units_per_em == 0 { return 500u64 }
+    (adv_em * 1000u64) / tt.units_per_em
+}
+
+fn tt_glyph_offset(tt: TTFontCtx, gid: u64) -> (u64, u64) {
+    let off_a = if tt.loca_fmt == 0u64 {
+        be_u16(tt.raw, tt.loca_off + gid * 2u64) * 2u64
+    } else {
+        be_u32(tt.raw, tt.loca_off + gid * 4u64)
+    }
+    let off_b = if tt.loca_fmt == 0u64 {
+        be_u16(tt.raw, tt.loca_off + (gid + 1u64) * 2u64) * 2u64
+    } else {
+        be_u32(tt.raw, tt.loca_off + (gid + 1u64) * 4u64)
+    }
+    if off_b < off_a || tt.glyf_off + off_b > tt.raw.len() { return (0u64, 0u64) }
+    (tt.glyf_off + off_a, tt.glyf_off + off_b)
+}
+
+struct FontSubsetPdf {
+    font_file: Vec<u8>,
+    widths: Vec<u64>, // indexed by CID (= GID) from 0 to max_cid
+    max_cid: u64,
+    cps_sorted: Vec<u32>,
+}
+
+
+fn build_sparse_tt_subset(tt: TTFontCtx, cps: [u32]) -> FontSubsetPdf {
+    let used_gids: Vec<u64> = Vec.new<u64>()
+    for cp in cps {
+        let g = tt_unicode_to_gid(tt, cp)
+        if g < tt.num_glyphs { if !used_gids.contains(g) { used_gids.push(g) } }
+    }
+    if !used_gids.contains(0u64) { used_gids.push(0u64) }
+
+    // Copy loca offsets and glyf bytes only for used gids (sparse slots have equal start/end offset)
+    let glyf_data = std.bytes.Bytes.new()
+    let offsets: Vec<u64> = Vec.new<u64>()
+    offsets.push(0u64)
+    for gid in 0..tt.num_glyphs {
+        if used_gids.contains(gid) {
+            let (go, ge) = tt_glyph_offset(tt, gid)
+            if ge > go { glyf_data.push_bytes(tt.raw[go..ge]) }
+            while glyf_data.len() % 4u64 != 0 { glyf_data.push_byte(0u8) }
+        }
+        offsets.push(glyf_data.len())
+    }
+
+    let loca = std.bytes.Bytes.new()
+    for off in offsets { loca.push_u32_be(off.to_u32()) }
+
+    let head_v = tt.raw.view_of()[tt.head_off..(tt.head_off + 54)]
+    let hb = head_v.to_vec()
+    let head_b = hb
+    head_b[50] = 0u8; head_b[51] = 1u8
+    head_b[8] = 0u8; head_b[9] = 0u8; head_b[10] = 0u8; head_b[11] = 0u8
+
+    // Copy maxp verbatim from original
+    let maxp_off = 0u64
+    let num_tables = be_u16(tt.raw, 4)
+    for i in 0..num_tables {
+        let off = 12u64 + i * 16u64
+        if be_u32(tt.raw, off) == 0x6D617870u64 { maxp_off = be_u32(tt.raw, off + 8); break }
+    }
+    let maxp_b = if maxp_off + 32 <= tt.raw.len() { tt.raw.view_of()[maxp_off..(maxp_off + 32)].to_vec() } else { tt.raw.view_of()[tt.hhea_off..(tt.hhea_off + 32)].to_vec() }
+
+    // Use original hmtx (only metrics of used glyphs matter)
+    let hmtx_len = tt.num_hmetrics * 4u64 + (if tt.num_glyphs > tt.num_hmetrics { tt.num_glyphs - tt.num_hmetrics } else { 0u64 })
+    let hmtx_slice = if tt.hmtx_off + hmtx_len <= tt.raw.len() { tt.raw.view_of()[tt.hmtx_off..(tt.hmtx_off + hmtx_len)].to_vec() } else { Vec.new<u8>() }
+    let hhea_slice = tt.raw.view_of()[tt.hhea_off..(tt.hhea_off + 36)].to_vec()
+
+    // Assemble minimal SFNT (sorted tags: glyf, head, hhea, hmtx, loca, maxp)
+    let tags: [u32; 6] = [0x676C7966u32, 0x68656164u32, 0x68686561u32, 0x686D7478u32, 0x6C6F6361u32, 0x6D617870u32]
+    let datas: Vec<Vec<u8>> = [glyf_data.into_vec(), head_b, hhea_slice, hmtx_slice, loca.into_vec(), maxp_b]
+    let out = std.bytes.Bytes.new()
+    out.push_u32_be(0x00010000u32)
+    out.push_u16_be(6u16)
+    out.push_u16_be(64u16)
+    out.push_u16_be(2u16)
+    out.push_u16_be(32u16)
+    let cur_off = 12u64 + 6u64 * 16u64
+    for i in 0..6u64 {
+        let d = datas[i]
+        out.push_u32_be(tags[i])
+        out.push_u32_be(tt_table_checksum(d.view_of()))
+        out.push_u32_be(cur_off.to_u32())
+        out.push_u32_be(d.len().to_u32())
+        cur_off += (d.len() + 3u64) / 4u64 * 4u64
+    }
+    for i in 0..6u64 {
+        out.push_bytes(datas[i].view_of())
+        while out.len() % 4u64 != 0 { out.push_byte(0u8) }
+    }
+
+    let max_cid = 0u64
+    for g in used_gids { if g > max_cid { max_cid = g } }
+    let widths: Vec<u64> = Vec.new<u64>()
+    for cid in 0..(max_cid + 1u64) {
+        widths.push(tt_glyph_advance_1000(tt, cid))
+    }
+
+    FontSubsetPdf {
+        font_file: out.into_vec(),
+        widths: widths,
+        max_cid: max_cid,
+        cps_sorted: cps.to_vec(),
+    }
+}
+
+fn tt_table_checksum(b: [u8]) -> u32 {
+    let sum: u64 = 0u64
+    let i = 0u64
+    while i < b.len() {
+        let b0 = b[i].to_u64()
+        let b1 = if i + 1 < b.len() { b[i + 1].to_u64() } else { 0u64 }
+        let b2 = if i + 2 < b.len() { b[i + 2].to_u64() } else { 0u64 }
+        let b3 = if i + 3 < b.len() { b[i + 3].to_u64() } else { 0u64 }
+        let word = (b0 << 24) | (b1 << 16) | (b2 << 8) | b3
+        sum = (sum + word) & 0xFFFFFFFFu64
+        i += 4u64
+    }
+    sum.to_u32()
+}
+
+// ==================== PDF 文本排版与绘制 ====================
+
+fn pdf_hex_gid(gid: u64) -> str {
+    let hi = (gid >> 8u64) & 0xFFu64
+    let lo = gid & 0xFFu64
+    let hex_chars = "0123456789ABCDEF"
+    let cb = std.bytes.of_str(hex_chars)
+    let buf = std.bytes.Bytes.new()
+    buf.push_byte(cb[hi / 16u64]); buf.push_byte(cb[hi % 16u64])
+    buf.push_byte(cb[lo / 16u64]); buf.push_byte(cb[lo % 16u64])
+    std.text.from_utf8_lossy(buf.view_of())
+}
+
+fn utf8_next_cp(s: [u8], pos: u64) -> (u32, u64) {
+    let b0 = s[pos]
+    if b0 < 0x80u8 { return (b0.to_u32(), pos + 1u64) }
+    if (b0 & 0xE0u8) == 0xC0u8 && pos + 1 < s.len() {
+        return ((((b0 & 0x1Fu8).to_u32()) << 6) | (s[pos + 1] & 0x3Fu8).to_u32(), pos + 2u64)
+    }
+    if (b0 & 0xF0u8) == 0xE0u8 && pos + 2 < s.len() {
+        return ((((b0 & 0x0Fu8).to_u32()) << 12) | (((s[pos + 1] & 0x3Fu8).to_u32()) << 6) | (s[pos + 2] & 0x3Fu8).to_u32(), pos + 3u64)
+    }
+    if (b0 & 0xF8u8) == 0xF0u8 && pos + 3 < s.len() {
+        return ((((b0 & 0x07u8).to_u32()) << 18) | (((s[pos + 1] & 0x3Fu8).to_u32()) << 12) | (((s[pos + 2] & 0x3Fu8).to_u32()) << 6) | (s[pos + 3] & 0x3Fu8).to_u32(), pos + 4u64)
+    }
+    (32u32, pos + 1u64)
+}
+
+fn est_text_width(text: str, size: f64, tt: TTFontCtx) -> f64 {
+    let b = std.bytes.of_str(text)
+    let pos = 0u64
+    let units = 0.0
+    while pos < b.len() {
+        let (cp, next_p) = utf8_next_cp(b, pos)
+        pos = next_p
+        let gid = tt_unicode_to_gid(tt, cp)
+        units += tt_glyph_advance_1000(tt, gid).to_f64() / 1000.0
+    }
+    units * size
+}
+
+fn draw_pdf_text_at(mut out: std.bytes.Bytes, x: f64, y: f64, text: str, size: f64, tt: TTFontCtx, gray: f64) {
+    let b = std.bytes.of_str(text)
+    let pos = 0u64
+    let hex = std.bytes.Bytes.new()
+    while pos < b.len() {
+        let (cp, next_p) = utf8_next_cp(b, pos)
+        pos = next_p
+        let gid = tt_unicode_to_gid(tt, cp)
+        hex.push_str(pdf_hex_gid(gid))
+    }
+    out.push_str("BT /F1 ${pdf_f1(size)} Tf ${pdf_f1(gray)} g ${pdf_f1(x)} ${pdf_f1(y)} Td <${std.text.from_utf8_lossy(hex.view_of())}> Tj ET\n")
+}
+
+fn to_unicode_hex(cp: u32) -> str {
+    if cp <= 0xFFFFu32 {
+        return hex4_str(cp)
+    }
+    // Surrogate pair
+    let v = cp - 0x10000u32
+    let hi = 0xD800u32 + (v >> 10)
+    let lo = 0xDC00u32 + (v & 0x3FFu32)
+    "${hex4_str(hi)}${hex4_str(lo)}"
+}
+
+fn hex4_str(v: u32) -> str {
+    let hex_chars = "0123456789ABCDEF"
+    let cb = std.bytes.of_str(hex_chars)
+    let b = std.bytes.Bytes.new()
+    b.push_byte(cb[(v >> 12) & 15u32]) ; b.push_byte(cb[(v >> 8) & 15u32])
+    b.push_byte(cb[(v >> 4) & 15u32]); b.push_byte(cb[v & 15u32])
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+fn build_tounicode_cmap(tt: TTFontCtx, cps: [u32]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_str("/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def\n/CMapName /Adobe-Identity-UCS def\n/CMapType 2 def\n1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\n")
+    let i = 0u64
+    while i < cps.len() {
+        let batch = std.num.min(100u64, cps.len() - i)
+        out.push_str("${batch} beginbfchar\n")
+        for j in 0..batch {
+            let cp = cps[i + j]
+            let gid = tt_unicode_to_gid(tt, cp)
+            out.push_str("<${pdf_hex_gid(gid)}> <${to_unicode_hex(cp)}>\n")
+        }
+        out.push_str("endbfchar\n")
+        i += batch
+    }
+    out.push_str("endcmap\nCMapName currentdict /CMap defineresource pop\nend\nend\n")
+    out.into_vec()
+}
+
+fn build_widths_array(widths: [u64]) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("[")
+    // Write in compact runs of 16
+    for i in 0..widths.len() {
+        if i > 0u64 { out.push_str(if i % 16u64 == 0u64 { "\n" } else { " " }) }
+        out.push_u64(widths[i])
+    }
+    out.push_str("]")
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// 纯 Blood 生成中文 PDF 字节。
+pub fn write_pdf_bytes(m: DocModel, pages_per_merge: bool) -> Vec<u8> needs { std.sys.Fs } fails { AppError } {
+    let tt_opt = load_tt_font_from_sys()
+    let tt: TTFontCtx = match tt_opt {
+        .Some(t) => t,
+        .None => fail AppError.Export { msg: "未找到系统中文字体（需要 macOS 自带 Arial Unicode 或 STHeiti）" },
+    }
+
+    // Collect all unique codepoints used in document
+    let all_text = model_to_plain_text(m)
+    let cps: Vec<u32> = Vec.new<u32>()
+    let ab = std.bytes.of_str(all_text)
+    let ap = 0u64
+    while ap < ab.len() {
+        let (cp, nxt) = utf8_next_cp(ab, ap)
+        ap = nxt
+        if cp != 0u32 && !cps.contains(cp) { cps.push(cp) }
+    }
+    cps.sort()
+
+    let subset = build_sparse_tt_subset(tt, cps.view_of())
+    let compressed_font = zlib_deflate_bytes(subset.font_file.view_of())
+    let touni_raw = build_tounicode_cmap(tt, cps.view_of())
+    let compressed_touni = zlib_deflate_bytes(touni_raw.view_of())
+
+    // Layout pages (A4 portrait: 595 x 842 pt)
+    let pw = 595.0
+    let ph = 842.0
+    let margin_l = 42.0
+    let margin_r = 42.0
+    let usable_w = pw - margin_l - margin_r
+
+    let pages_content: Vec<Vec<u8>> = Vec.new<Vec<u8>>()
+    let cur_content = std.bytes.Bytes.new()
+    let y = ph - 54.0
+
+    // closures cannot capture mut cur_content easily in Blood; use top-level helper with state struct
+    let st = LayoutState { y: y, content: cur_content }
+    render_blocks(m, mut st, mut pages_content, tt, usable_w, margin_l, margin_l)
+    if st.content.len() > 0 || pages_content.is_empty() {
+        pages_content.push(st.content.into_vec())
+    }
+
+    // Build PDF objects (numbered manually)
+    // 1 Catalog, 2 Pages, 3 Type0 Font, 4 CIDFont, 5 FontDescriptor, 6 FontFile2, 7 ToUnicode, 8 WidthsObj, 9.. page objects + content streams
+    let page_count = pages_content.len()
+    let obj_count = 8u64 + page_count * 2u64
+    let offsets: Vec<u64> = Vec.filled<u64>(obj_count + 1u64, 0u64)
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("%PDF-1.7\n%âãÏÓ\n")
+
+    // Obj 1: Catalog
+    write_obj_header(mut buf, mut offsets, 1u64)
+    buf.push_str("<< /Type /Catalog /Pages 2 0 R >>\nendobj\n")
+    // Obj 2: Pages
+    let kids = std.bytes.Bytes.new()
+    for i in 0..page_count {
+        let pid = 9u64 + i * 2u64
+        kids.push_str("${pid} 0 R ")
+    }
+    write_obj_header(mut buf, mut offsets, 2u64)
+    buf.push_str("<< /Type /Pages /Count ${page_count} /Kids [${std.text.from_utf8_lossy(kids.view_of())}] >>\nendobj\n")
+    // Obj 3: Type0 Font
+    write_obj_header(mut buf, mut offsets, 3u64)
+    buf.push_str("<< /Type /Font /Subtype /Type0 /BaseFont /ArialUnicode /Encoding /Identity-H /DescendantFonts [4 0 R] /ToUnicode 7 0 R >>\nendobj\n")
+    // Obj 4: CIDFontType2
+    write_obj_header(mut buf, mut offsets, 4u64)
+    buf.push_str("<< /Type /Font /Subtype /CIDFontType2 /BaseFont /ArialUnicode /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> /FontDescriptor 5 0 R /DW 1000 /W ${build_widths_array(subset.widths.view_of())} /CIDToGIDMap /Identity >>\nendobj\n")
+    // Obj 5: FontDescriptor
+    write_obj_header(mut buf, mut offsets, 5u64)
+    buf.push_str("<< /Type /FontDescriptor /FontName /ArialUnicode /Flags 4 /FontBBox [0 -200 1000 1000] /ItalicAngle 0 /Ascent 880 /Descent -120 /CapHeight 700 /StemV 80 /FontFile2 6 0 R >>\nendobj\n")
+    // Obj 6: FontFile2 stream
+    write_obj_header(mut buf, mut offsets, 6u64)
+    buf.push_str("<< /Length ${compressed_font.len()} /Filter /FlateDecode /Length1 ${subset.font_file.len()} >>\nstream\n")
+    buf.push_bytes(compressed_font.view_of())
+    buf.push_str("\nendstream\nendobj\n")
+    // Obj 7: ToUnicode
+    write_obj_header(mut buf, mut offsets, 7u64)
+    buf.push_str("<< /Length ${compressed_touni.len()} /Filter /FlateDecode >>\nstream\n")
+    buf.push_bytes(compressed_touni.view_of())
+    buf.push_str("\nendstream\nendobj\n")
+    // Obj 8 reserved placeholder (keep numbering consistent)
+    write_obj_header(mut buf, mut offsets, 8u64)
+    buf.push_str("null\nendobj\n")
+
+    for i in 0..page_count {
+        let pid = 9u64 + i * 2u64
+        let cid = pid + 1u64
+        let raw_stream = pages_content[i]
+        let comp = zlib_deflate_bytes(raw_stream.view_of())
+        write_obj_header(mut buf, mut offsets, pid)
+        buf.push_str("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${pdf_f1(pw)} ${pdf_f1(ph)}] /Resources << /Font << /F1 3 0 R >> >> /Contents ${cid} 0 R >>\nendobj\n")
+        write_obj_header(mut buf, mut offsets, cid)
+        buf.push_str("<< /Length ${comp.len()} /Filter /FlateDecode >>\nstream\n")
+        buf.push_bytes(comp.view_of())
+        buf.push_str("\nendstream\nendobj\n")
+    }
+
+    let xref_pos = buf.len()
+    buf.push_str("xref\n0 ${obj_count + 1u64}\n0000000000 65535 f \r\n")
+    for id in 1u64..(obj_count + 1u64) {
+        buf.push_str(fmt10(offsets[id]))
+    }
+    buf.push_str("trailer\n<< /Size ${obj_count + 1u64} /Root 1 0 R >>\nstartxref\n${xref_pos}\n%%EOF\n")
+    buf.into_vec()
+}
+
+struct LayoutState {
+    y: f64,
+    content: std.bytes.Bytes,
+}
+
+fn flush_layout_page(mut st: LayoutState, mut pages_content: Vec<Vec<u8>>, margin_l: f64) {
+    st.content.push_str("${margin_l} 30 m ${842.0 - margin_l} 30 l S\n")
+    let saved = std.mem.replace(mut st.content, std.bytes.Bytes.new())
+    pages_content.push(saved.into_vec())
+    st.y = 842.0 - 54.0
+}
+
+fn render_blocks(m: DocModel, mut st: LayoutState, mut pages_content: Vec<Vec<u8>>, tt: TTFontCtx, usable_w: f64, margin_l: f64, x_start: f64) {
+    if !m.title.is_empty() {
+        if st.y < 100.0 { flush_layout_page(mut st, mut pages_content, margin_l) }
+        draw_pdf_text_at(mut st.content, margin_l, st.y, m.title, 20.0, tt, 0.1)
+        st.y -= 30.0
+    }
+    for b in m.blocks {
+        match b.kind {
+            .Table => render_pdf_table(b.table.view_of(), mut st, mut pages_content, tt, usable_w, margin_l),
+            _ => {
+                let size: f64 = match b.kind {
+                    .Heading1 => 18.0, .Heading2 => 15.0, .Heading3 => 13.0, _ => 11.0,
+                }
+                let line_h = size * 1.5
+                let text = if b.kind is .Bullet { "• ${b.text}" } else { b.text }
+                // Wrap by measured width
+                let lines = wrap_pdf_text(text, usable_w, size, tt)
+                for ln in lines {
+                    if st.y < 70.0 { flush_layout_page(mut st, mut pages_content, margin_l) }
+                    draw_pdf_text_at(mut st.content, margin_l, st.y, ln, size, tt, if b.kind is .Para { 0.15 } else { 0.0 })
+                    st.y -= line_h
+                }
+                st.y -= 4.0
+            },
+        }
+    }
+}
+
+fn wrap_pdf_text(text: str, max_w: f64, size: f64, tt: TTFontCtx) -> Vec<str> {
+    let lines: Vec<str> = Vec.new<str>()
+    let b = std.bytes.of_str(text)
+    let cur = std.bytes.Bytes.new()
+    let cur_w = 0.0
+    let pos = 0u64
+    while pos < b.len() {
+        let (cp, nxt) = utf8_next_cp(b, pos)
+        let ch = std.text.from_utf8_lossy(b[pos..nxt])
+        pos = nxt
+        let gid = tt_unicode_to_gid(tt, cp)
+        let w = tt_glyph_advance_1000(tt, gid).to_f64() / 1000.0 * size
+        if cur_w + w > max_w && cur.len() > 0u64 {
+            lines.push(std.text.from_utf8_lossy(cur.view_of()))
+            cur.clear()
+            cur_w = 0.0
+        }
+        cur.push_str(ch)
+        cur_w += w
+    }
+    if cur.len() > 0u64 || lines.is_empty() { lines.push(std.text.from_utf8_lossy(cur.view_of())) }
+    lines
+}
+
+fn render_pdf_table(rows: [Vec<str>], mut st: LayoutState, mut pages_content: Vec<Vec<u8>>, tt: TTFontCtx, usable_w: f64, margin_l: f64) {
+    if rows.is_empty() { return }
+    let ncols = 1u64
+    for r in rows { ncols = std.num.max(ncols, r.len()) }
+    let col_w = usable_w / ncols.to_f64()
+    let font_size = 9.5
+    let pad = 4.0
+
+    for ri in 0..rows.len() {
+        // Wrap cells in this row
+        let wrapped: Vec<Vec<str>> = Vec.new<Vec<str>>()
+        let max_lines = 1u64
+        for ci in 0..ncols {
+            let cell_s = if ci < rows[ri].len() { rows[ri][ci] } else { "" }
+            let wlines = wrap_pdf_text(cell_s, col_w - pad * 2.0, font_size, tt)
+            if wlines.len() > max_lines { max_lines = wlines.len() }
+            wrapped.push(wlines)
+        }
+        let row_h = (max_lines.to_f64() * (font_size * 1.35)) + pad * 2.0
+        if st.y - row_h < 60.0 { flush_layout_page(mut st, mut pages_content, margin_l) }
+        let top_y = st.y + 4.0
+        let bottom_y = top_y - row_h
+
+        // Header background
+        if ri == 0u64 {
+            st.content.push_str("0.91 0.94 0.98 rg ${pdf_f1(margin_l)} ${pdf_f1(bottom_y)} ${pdf_f1(usable_w)} ${pdf_f1(row_h)} re f\n")
+        }
+        // Grid borders
+        st.content.push_str("0.6 G 0.5 w\n")
+        for ci in 0..(ncols + 1u64) {
+            let lx = margin_l + ci.to_f64() * col_w
+            st.content.push_str("${pdf_f1(lx)} ${pdf_f1(bottom_y)} m ${pdf_f1(lx)} ${pdf_f1(top_y)} l S\n")
+        }
+        st.content.push_str("${pdf_f1(margin_l)} ${pdf_f1(top_y)} m ${pdf_f1(margin_l + usable_w)} ${pdf_f1(top_y)} l S\n")
+        st.content.push_str("${pdf_f1(margin_l)} ${pdf_f1(bottom_y)} m ${pdf_f1(margin_l + usable_w)} ${pdf_f1(bottom_y)} l S\n")
+
+        for ci in 0..ncols {
+            for li in 0..wrapped[ci].len() {
+                let ty = top_y - pad - (font_size * 1.35) * (li.to_f64() + 0.8)
+                draw_pdf_text_at(mut st.content, margin_l + ci.to_f64() * col_w + pad, ty, wrapped[ci][li], font_size, tt, 0.05)
+            }
+        }
+        st.y = bottom_y
+    }
+    st.y -= 14.0
+}
+
+fn write_obj_header(mut buf: std.bytes.Bytes, mut offsets: Vec<u64>, id: u64) {
+    offsets[id] = buf.len()
+    buf.push_u64(id)
+    buf.push_str(" 0 obj\n")
+}
+
+fn fmt10(n: u64) -> str {
+    let s = "${n}"
+    while s.len() < 10u64 { s = std.text.concat("0", s) }
+    "${s} 00000 n \r\n"
+}
