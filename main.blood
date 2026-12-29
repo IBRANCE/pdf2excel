@@ -31,7 +31,8 @@ pdf2excel - 使用 Blood 语言实现的 PDF 转 Excel 工具
                          分别是 -m tsv / -m layout / -m raw 的快捷方式
       --pages <范围>     页码范围（1 起始），如 1-3,5（默认全部页）
       --password <密码>  PDF 打开密码
-      --one-sheet        所有页合并到同一个工作表 / 同一个 CSV
+      --one-sheet        所有页合并到同一个工作表 / 同一个 CSV（默认行为）
+      --split-sheets     每页拆分为单独的工作表（或按页分段输出 CSV）
       --strings          所有单元格一律按文本写入（默认自动识别数值，保留 001 等编号格式）
       --no-style         不加粗首行、不冻结首行
       --no-width         不自动调整列宽
@@ -98,7 +99,7 @@ fn arg_value(args: [str], i: u64, a: str) -> Result<str, str> {
 
 fn parse_cli(args: [str]) -> CliResult {
     let cfg = Config.default()
-    let one_sheet = false
+    let one_sheet = true
     let out_dir = ""
     let page_headers = true
     if args.is_empty() {
@@ -161,6 +162,11 @@ fn parse_cli(args: [str]) -> CliResult {
         }
         if a == "--one-sheet" {
             one_sheet = true
+            i += 1
+            continue
+        }
+        if a == "--split-sheets" {
+            one_sheet = false
             i += 1
             continue
         }
@@ -238,11 +244,31 @@ fn ensure_parent_dir(path: str) needs { std.sys.Fs } fails { AppError } {
     }
 }
 
+fn rows_equal(a: [str], b: [str]) -> bool {
+    if a.len() != b.len() { return false }
+    let i: u64 = 0u64
+    while i < a.len() {
+        if a[i] != b[i] { return false }
+        i += 1
+    }
+    true
+}
+
 fn merge_sheets_into_one(sheets: [Sheet]) -> Vec<Sheet> {
     let all_rows: Vec<Vec<str>> = Vec.new<Vec<str>>()
-    for s in sheets {
-        for r in s.rows {
-            all_rows.push(r.clone())
+    let first_row: Vec<str> = if sheets.len() > 0u64 && sheets[0].rows.len() > 0u64 {
+        sheets[0].rows[0].clone()
+    } else {
+        []
+    }
+    let has_first = !first_row.is_empty()
+    for si in 0..sheets.len() {
+        for ri in 0..sheets[si].rows.len() {
+            // 合并多页时跳过后续页与首页首行完全相同的重复表头行
+            if si > 0u64 && ri == 0u64 && has_first && rows_equal(sheets[si].rows[ri].view_of(), first_row.view_of()) {
+                continue
+            }
+            all_rows.push(sheets[si].rows[ri].clone())
         }
     }
     [Sheet { name: "Sheet1", rows: all_rows }]
@@ -307,6 +333,30 @@ fn app_err_text(e: AppError) -> str {
 pub fn main() -> u8 needs { std.sys.Host } {
     provide { std.sys.Host } {
         let args = std.os.args()
+        // 无参数启动（或显式 --gui）时进入纯 Blood 原生 GUI；从 Finder 拖入文件时参数是 .pdf 路径。
+        if args.is_empty() || (args.len() == 1u64 && args[0] == "--gui") {
+            return provide {
+                GuiSys,
+                ui.WindowHost,
+                ui.desktop.DesktopSys,
+                ui.desktop.Host.Live,
+            } {
+                gui_main()
+            }
+        }
+        // Finder 右键「打开方式」或拖拽文件到 .app 图标传入的是 PDF/目录路径，转为 GUI 并自动载入。
+        if args.len() == 1u64 && args[0].ends_with(".pdf") && !args[0].contains("://") {
+            if std.sys.Fs.exists(args[0]) ?? false {
+                return provide {
+                    GuiSys,
+                    ui.WindowHost,
+                    ui.desktop.DesktopSys,
+                    ui.desktop.Host.Live,
+                } {
+                    gui_main_with_initial(args[0].clone())
+                }
+            }
+        }
         let parsed = parse_cli(args.view_of())
         if !parsed.run {
             let msg = parsed.err_msg

@@ -1,0 +1,859 @@
+namespace pdf2excel
+
+extern service GuiSys {
+    fn getpid() -> i32 = "getpid"
+    fn proc_pidpath(pid: i32, buffer: [u8]) -> i32 = "proc_pidpath"
+    fn drop_attach() -> i32 = "pdf2excel_drop_attach"
+    fn drop_hover() -> i32 = "pdf2excel_drop_hover_state"
+    fn install_open_delegate() -> i32 = "pdf2excel_install_open_delegate"
+}
+
+fn install_open_delegate() -> i32 needs { GuiSys } {
+    GuiSys.install_open_delegate()
+}
+
+fn attach_window_drop_target() -> i32 needs { GuiSys } {
+    GuiSys.drop_attach()
+}
+
+fn window_drop_is_hovering() -> bool needs { GuiSys } {
+    GuiSys.drop_hover() != 0
+}
+
+fn self_executable_path() -> str needs { GuiSys } {
+    let pid = GuiSys.getpid()
+    let raw = std.bytes.Bytes.zeroed(4096u64)
+    let buf: [u8] = raw.slice_mut(0u64, 4096u64)
+    let n = GuiSys.proc_pidpath(pid, buf)
+    if n <= 0i32 { return "" }
+    std.text.from_utf8_lossy(raw.view_of()[0..n.to_u64()])
+}
+
+@derive(Eq)
+enum GuiMsg {
+    AddPdfs
+    AddFolder
+    PasteFromClipboard
+    ClearAll
+    RemoveSelected
+    SelectItem(u64)
+    OpenOriginal
+    RevealOutputs
+    OpenOutputs
+    ToggleFormat
+    SetMode(u64)
+    SetPages(str)
+    SetPassword(str)
+    ToggleOneSheet
+    ToggleStrings
+    ToggleHeader
+    ToggleWidth
+    ToggleBom
+    ToggleSameDir
+    PickOutDir
+    ToggleTheme
+    Start
+    Cancel
+    PollTick
+}
+
+struct GuiItem {
+    path: str
+    is_dir: bool
+    status: u64 = 0u64 // 0 待转换, 1 转换中, 2 完成, 3 失败, 4 已取消
+    detail: str = ""
+    outputs: Vec<str> = []
+}
+
+struct GuiState {
+    items: Vec<GuiItem> = []
+    selected: u64 = 0u64
+    is_csv: bool = false
+    mode_idx: u64 = 0u64
+    pages: str = ""
+    password: str = ""
+    one_sheet: bool = true
+    strings_only: bool = false
+    header_style: bool = true
+    auto_width: bool = true
+    bom: bool = true
+    same_dir: bool = true
+    out_dir: str = ""
+    light_theme: bool = false
+    drop_hovering: bool = false
+
+    running: bool = false
+    cancelled: bool = false
+    work_dir: str = ""
+    exe_path: str = ""
+    log_text: str = "准备就绪。点击「添加 PDF」或「添加文件夹」开始。"
+    cur_idx: u64 = 0u64
+    total_count: u64 = 0u64
+    ok_count: u64 = 0u64
+    fail_count: u64 = 0u64
+
+    preview_img: ui.ImageId = ui.ImageId.none()
+    preview_w: u64 = 0u64
+    preview_h: u64 = 0u64
+    preview_path: str = ""
+    preview_note: str = "选择左侧 PDF 可预览首页"
+    pending_rgba: Vec<u8> = []
+    pending_w: u64 = 0u64
+    pending_h: u64 = 0u64
+    has_pending_img: bool = false
+}
+
+fn basename_of(path: str) -> str {
+    let cut: u64 = 0u64
+    let b = std.bytes.of_str(path)
+    for i in 0..b.len() {
+        if b[i] == 47u8 { cut = i + 1u64 }
+    }
+    path[cut..path.len()].clone()
+}
+
+fn dirname_of(path: str) -> str {
+    let cut: u64 = 0u64
+    let b = std.bytes.of_str(path)
+    for i in 0..b.len() {
+        if b[i] == 47u8 { cut = i }
+    }
+    if cut == 0u64 { return "/" }
+    path[0..cut].clone()
+}
+
+fn is_probable_pdf(path: str) -> bool {
+    path.ends_with(".pdf") || path.ends_with(".PDF")
+}
+
+fn file_output_path(s: GuiState, it: GuiItem) -> str {
+    let base_dir = if s.same_dir { dirname_of(it.path) } else { s.out_dir }
+    let base_name = basename_of(it.path)
+    let stem = if is_probable_pdf(base_name) { base_name[0..(base_name.len() - 4u64)].clone() } else { base_name }
+    let ext = if s.is_csv { "csv" } else { "xlsx" }
+    "${base_dir}/${stem}.${ext}"
+}
+
+fn item_output_target(s: GuiState, it: GuiItem) -> str {
+    if it.is_dir {
+        let base_dir = if s.same_dir { dirname_of(it.path) } else { s.out_dir }
+        "${base_dir}/${basename_of(it.path)}_excel"
+    } else {
+        file_output_path(s, it)
+    }
+}
+
+fn file_unique_path(target: str) -> str needs { std.sys.Fs } {
+    if !fs_exists(target) { return target.clone() }
+    let stem = target[0..(target.len() - 4u64)].clone()
+    let ext = target[(target.len() - 4u64)..target.len()].clone()
+    for n in 1..1000u64 {
+        let cand = "${stem} ${n}${ext}"
+        if !fs_exists(cand) { return cand }
+    }
+    target.clone()
+}
+
+fn append_gui_log(mut s: GuiState, line: str) {
+    if s.log_text.is_empty() {
+        s.log_text = line.clone()
+    } else {
+        s.log_text = "${s.log_text}\n${line}"
+    }
+    if s.log_text.len() > 16000u64 {
+        s.log_text = s.log_text[(s.log_text.len() - 11000u64)..s.log_text.len()].clone()
+    }
+}
+
+fn last_nonempty_line_fixed(detail: str) -> str {
+    find_last_line(detail.lines(), 0u64)
+}
+fn find_last_line(lines: [str], idx: u64) -> str {
+    if idx >= lines.len() { return "" }
+    let cur = std.text.trim_view(lines[idx]).to_owned()
+    let rest = find_last_line(lines, idx + 1u64)
+    if rest.is_empty() { cur } else { rest }
+}
+
+fn add_paths(mut s: GuiState, paths: [str]) needs { std.sys.Fs } {
+    for p in paths {
+        let trimmed = trim_text(p)
+        if trimmed.is_empty() { continue }
+        if !fs_exists(trimmed) { continue }
+        let is_dir = !is_probable_pdf(trimmed)
+        let dup = false
+        for ex in s.items {
+            if ex.path == trimmed { dup = true }
+        }
+        if dup { continue }
+        s.items.push(GuiItem { path: trimmed, is_dir: is_dir })
+        s.selected = s.items.len() - 1u64
+    }
+}
+
+fn selected_idx(s: GuiState) -> u64 {
+    if s.items.is_empty() { return 0u64 }
+    if s.selected >= s.items.len() { return s.items.len() - 1u64 }
+    s.selected
+}
+
+fn schedule_preview(mut s: GuiState) needs { std.sys.Fs, std.sys.Process } {
+    if s.items.is_empty() {
+        s.preview_path = ""
+        s.preview_note = "选择左侧 PDF 可预览首页"
+        return
+    }
+    let idx = selected_idx(s)
+    let it = s.items[idx]
+    if it.is_dir {
+        s.preview_path = ""
+        s.preview_note = "文件夹批量转换：${basename_of(it.path)}"
+        return
+    }
+    if s.preview_path == it.path && (!s.preview_img.is_none() || !s.preview_note.is_empty()) {
+        if s.preview_img.is_none() == false || s.preview_note != "正在生成首页预览…" { return }
+    }
+    s.preview_path = it.path.clone()
+    s.preview_note = "正在生成首页预览…"
+    s.preview_img = ui.ImageId.none()
+    let ppm_path = "${s.work_dir}/preview.ppm"
+    // 用后台 shell 渲染首页 PPM，主循环下一次 PollTick 或预览定时器读取，避免阻塞 UI
+    let out_base = ppm_path[0..(ppm_path.len() - 4u64)].clone()
+    let done_marker = "${s.work_dir}/preview_done"
+    if fs_exists(done_marker) {
+        let _ = run_shell_sync("rm -f ${sh_quote(done_marker)}", 1000)
+    }
+    let pw_flag = if s.password.is_empty() { "" } else { " -upw ${sh_quote(s.password)}" }
+    let cmdline = "pdftoppm -f 1 -l 1 -singlefile -scale-to 720${pw_flag} ${sh_quote(it.path)} ${sh_quote(out_base)} > ${sh_quote("${s.work_dir}/preview.log")} 2>&1; echo $$? > ${sh_quote(done_marker)}"
+    let script = "( ${cmdline} ) >/dev/null 2>&1 </dev/null &"
+    let c = std.sys.command("/bin/sh")
+    std.sys.arg(mut c, "-c")
+    std.sys.arg(mut c, script)
+    let _res: Result<std.sys.Output, std.sys.IoError> = try std.sys.Process.run_status(c)
+}
+
+fn try_load_preview_done(mut s: GuiState) needs { std.sys.Fs } {
+    let done_marker = "${s.work_dir}/preview_done"
+    if !fs_exists(done_marker) { return }
+    if s.preview_note != "正在生成首页预览…" { return }
+    let code_txt = trim_text(read_text_or_empty(done_marker))
+    if code_txt == "0" {
+        let ppm_path = "${s.work_dir}/preview.ppm"
+        let data = try { std.sys.Fs.read(ppm_path)? } catch { _ => [] }
+        match parse_ppm_rgba(data, 960u64) {
+            .Some((w, h, rgba)) => {
+                s.pending_rgba = rgba
+                s.pending_w = w
+                s.pending_h = h
+                s.has_pending_img = true
+                s.preview_note = ""
+            }
+            .None => {
+                s.preview_note = "首页预览解析失败"
+            }
+        }
+    } else {
+        let err = trim_text(read_text_or_empty("${s.work_dir}/preview.log"))
+        s.preview_note = if err.is_empty() { "无法预览（pdftoppm 未安装或文档加密）" } else { err }
+    }
+}
+
+fn launch_item_at(mut s: GuiState, idx: u64, mut cmds: ui.Cmds<GuiMsg>) needs { std.sys.Fs, std.sys.Process, ui.desktop.Host } {
+    s.cur_idx = idx
+    let it = s.items[idx].clone()
+    let raw_target = item_output_target(s, it)
+    let final_out = if it.is_dir { raw_target } else { file_unique_path(raw_target) }
+
+    let args = build_cli_args(
+        it.path,
+        final_out,
+        s.is_csv,
+        s.mode_idx,
+        s.pages,
+        s.password,
+        s.one_sheet,
+        s.strings_only,
+        s.header_style,
+        s.auto_width,
+        s.bom,
+    )
+    s.items[idx].status = 1u64
+    s.items[idx].detail = "正在转换…"
+    s.items[idx].outputs = [final_out.clone()]
+    append_gui_log(mut s, "[开始] ${it.path}")
+    append_gui_log(mut s, "  输出：${final_out}")
+
+    match start_background_job(s.work_dir, s.exe_path, args.view_of()) {
+        .Ok(_) => { cmds.after(std.time.millis(150), .PollTick) }
+        .Err(msg) => {
+            s.items[idx].status = 3u64
+            s.items[idx].detail = msg.clone()
+            s.fail_count += 1u64
+            append_gui_log(mut s, "[失败] ${msg}")
+            advance_after_job(mut s, mut cmds)
+        }
+    }
+}
+
+fn advance_after_job(mut s: GuiState, mut cmds: ui.Cmds<GuiMsg>) needs { std.sys.Process, std.sys.Fs, ui.desktop.Host } {
+    if s.cancelled {
+        s.running = false
+        append_gui_log(mut s, "[已取消] 用户取消了后续转换。")
+        return
+    }
+    if s.cur_idx + 1u64 < s.total_count {
+        launch_item_at(mut s, s.cur_idx + 1u64, mut cmds)
+        return
+    }
+    s.running = false
+    let summary = "全部完成：成功 ${s.ok_count}，失败 ${s.fail_count}"
+    append_gui_log(mut s, "──── ${summary} ────")
+    let _n: Result<(), ui.desktop.Error> = try ui.desktop.notify(ui.desktop.Notification {
+        title: "PDF 转 Excel",
+        body: summary,
+        subtitle: .None,
+        identifier: .None,
+    })
+}
+
+fn poll_running_job(mut s: GuiState, mut cmds: ui.Cmds<GuiMsg>) needs { std.sys.Process, std.sys.Fs, ui.desktop.Host } {
+    if !s.running { return }
+    let cur = s.cur_idx
+    if cur >= s.items.len() {
+        s.running = false
+        return
+    }
+    let log_txt = read_text_or_empty("${s.work_dir}/run.log")
+    // 显示新增日志到日志区（每次取最后几行摘要）
+    if s.items[cur].detail != log_txt || s.items[cur].detail == "正在转换…" {
+        // 更新摘要行
+        let last_line = last_nonempty_line_fixed(log_txt)
+        if !last_line.is_empty() { s.items[cur].detail = last_line }
+    }
+    if fs_exists("${s.work_dir}/done") {
+        let code = trim_text(read_text_or_empty("${s.work_dir}/done"))
+        let full_log = trim_text(log_txt)
+        if code == "0" {
+            s.items[cur].status = 2u64
+            s.items[cur].detail = last_nonempty_line_fixed(full_log)
+            s.ok_count += 1u64
+            append_gui_log(mut s, "[成功] ${full_log}")
+            // s.items[cur].outputs 已在启动时写入实际的（防覆盖重命名后）目标路径，保留它供「打开输出文件」使用。
+        } else {
+            s.items[cur].status = 3u64
+            let err = last_nonempty_line_fixed(full_log)
+            s.items[cur].detail = err.clone()
+            s.fail_count += 1u64
+            append_gui_log(mut s, "[失败] ${it_name(s.items[cur].path)}：${err}")
+        }
+        advance_after_job(mut s, mut cmds)
+        return
+    }
+    cmds.after(std.time.millis(180), .PollTick)
+}
+
+fn it_name(p: str) -> str { basename_of(p) }
+
+fn pick_files_dialog(title: str, prompt: str, dirs: bool) -> Option<Vec<str>> needs { ui.desktop.Host } {
+    let r: Result<Option<Vec<str>>, ui.desktop.Error> = try ui.desktop.open_files(ui.desktop.OpenFileOptions {
+        title: .Some(title.clone()),
+        prompt: .Some(prompt.clone()),
+        can_choose_files: !dirs,
+        can_choose_directories: dirs,
+        allows_multiple: true,
+        allowed_extensions: if dirs { [] } else { ["pdf"] },
+    })
+    match r { .Ok(v) => v, .Err(_) => .None }
+}
+
+fn on_gui(mut s: GuiState, move msg: GuiMsg, mut cmds: ui.Cmds<GuiMsg>) needs { std.sys.Process, std.sys.Fs, std.sys.Env, ui.desktop.Host } {
+    match msg {
+        GuiMsg.AddPdfs => {
+            let picked = pick_files_dialog("选择要转换的 PDF", "添加", false)
+            match picked {
+                .Some(ps) => {
+                    add_paths(mut s, ps.view_of())
+                    s.log_text = "已添加文件，当前队列共 ${s.items.len()} 项。"
+                    schedule_preview(mut s)
+                }
+                .None => {}
+            }
+        }
+        GuiMsg.AddFolder => {
+            let picked = pick_files_dialog("选择包含 PDF 的文件夹", "添加文件夹", true)
+            match picked {
+                .Some(ps) => {
+                    add_paths(mut s, ps.view_of())
+                    s.log_text = "已添加文件夹，当前队列共 ${s.items.len()} 项。"
+                }
+                .None => {}
+            }
+        }
+        GuiMsg.PasteFromClipboard => {
+            let fr: Result<Vec<str>, ui.desktop.Error> = try ui.desktop.clipboard_read_files()
+            let files = match fr { .Ok(v) => v, .Err(_) => [] }
+            if files.is_empty() {
+                s.log_text = "剪贴板中没有文件。可在 Finder 中复制 PDF 后点击此按钮。"
+            } else {
+                add_paths(mut s, files.view_of())
+                schedule_preview(mut s)
+            }
+        }
+        GuiMsg.ClearAll => {
+            if !s.running {
+                s.items = []
+                s.selected = 0u64
+                s.preview_img = ui.ImageId.none()
+                s.preview_path = ""
+                s.preview_note = "选择左侧 PDF 可预览首页"
+                s.log_text = "列表已清空。"
+            }
+        }
+        GuiMsg.RemoveSelected => {
+            if !s.running && !s.items.is_empty() {
+                let idx = selected_idx(s)
+                let _rm: Result<GuiItem, std.NotFound> = try s.items.remove(idx)
+                if s.selected > 0u64 { s.selected -= 1u64 }
+                s.preview_path = ""
+                schedule_preview(mut s)
+            }
+        }
+        GuiMsg.SelectItem(i) => {
+            if i < s.items.len() {
+                s.selected = i
+                if !s.running { schedule_preview(mut s) }
+            }
+        }
+        GuiMsg.OpenOriginal => {
+            if !s.items.is_empty() {
+                let p = s.items[selected_idx(s)].path
+                let _ = run_shell_sync("open ${sh_quote(p)}", 3000)
+            }
+        }
+        GuiMsg.RevealOutputs => {
+            let any = false
+            for it in s.items {
+                for out in it.outputs {
+                    if fs_exists(out) {
+                        let _ = run_shell_sync("open -R ${sh_quote(out)}", 3000)
+                        any = true
+                        break
+                    }
+                }
+                if any { break }
+            }
+            if !any {
+                let dir = if s.same_dir {
+                    if !s.items.is_empty() { dirname_of(s.items[0].path) } else { "/" }
+                } else { s.out_dir }
+                let _ = run_shell_sync("open ${sh_quote(dir)}", 3000)
+            }
+        }
+        GuiMsg.OpenOutputs => {
+            let mut_opened = false
+            for it in s.items {
+                for out in it.outputs {
+                    if fs_exists(out) {
+                        let _ = run_shell_sync("open ${sh_quote(out)}", 3000)
+                        mut_opened = true
+                    }
+                }
+            }
+            if !mut_opened { cmds.send(.RevealOutputs) }
+        }
+        GuiMsg.ToggleFormat => { s.is_csv = !s.is_csv }
+        GuiMsg.SetMode(i) => { s.mode_idx = i }
+        GuiMsg.SetPages(t) => { s.pages = move t }
+        GuiMsg.SetPassword(t) => { s.password = move t }
+        GuiMsg.ToggleOneSheet => { s.one_sheet = !s.one_sheet }
+        GuiMsg.ToggleStrings => { s.strings_only = !s.strings_only }
+        GuiMsg.ToggleHeader => { s.header_style = !s.header_style }
+        GuiMsg.ToggleWidth => { s.auto_width = !s.auto_width }
+        GuiMsg.ToggleBom => { s.bom = !s.bom }
+        GuiMsg.ToggleSameDir => {
+            s.same_dir = !s.same_dir
+            if !s.same_dir && s.out_dir.is_empty() {
+                if !s.items.is_empty() { s.out_dir = dirname_of(s.items[0].path) }
+            }
+        }
+        GuiMsg.PickOutDir => {
+            let picked = pick_files_dialog("选择输出目录", "选择", true)
+            match picked {
+                .Some(ps) => {
+                    if !ps.is_empty() {
+                        s.out_dir = ps[0].clone()
+                        s.same_dir = false
+                    }
+                }
+                .None => {}
+            }
+        }
+        GuiMsg.ToggleTheme => { s.light_theme = !s.light_theme }
+        GuiMsg.Start => {
+            if !s.running && !s.items.is_empty() {
+                if !s.same_dir && s.out_dir.is_empty() {
+                    s.log_text = "请先选择输出目录，或切换为「与原文件同目录」。"
+                } else {
+                    s.running = true
+                    s.cancelled = false
+                    s.total_count = s.items.len()
+                    s.ok_count = 0u64
+                    s.fail_count = 0u64
+                    s.log_text = "开始批量转换，共 ${s.total_count} 项…"
+                    for i in 0..s.items.len() {
+                        s.items[i].status = 0u64
+                        s.items[i].detail = ""
+                        s.items[i].outputs = []
+                    }
+                    launch_item_at(mut s, 0u64, mut cmds)
+                }
+            }
+        }
+        GuiMsg.Cancel => {
+            if s.running {
+                s.cancelled = true
+                cancel_background_job(s.work_dir)
+                if s.cur_idx < s.items.len() {
+                    s.items[s.cur_idx].status = 4u64
+                    s.items[s.cur_idx].detail = "已取消"
+                }
+                s.running = false
+                append_gui_log(mut s, "[已取消] 用户取消了转换。")
+            }
+        }
+        GuiMsg.PollTick => {
+            if s.running {
+                poll_running_job(mut s, mut cmds)
+            }
+            try_load_preview_done(mut s)
+            if s.preview_note == "正在生成首页预览…" {
+                cmds.after(std.time.millis(200), .PollTick)
+            }
+        }
+    }
+}
+
+fn draw_gui(s: GuiState, mut v: ui.View<GuiMsg>) {
+    let theme = if s.light_theme { ui.tokens.Theme.Light } else { ui.tokens.Theme.Dark }
+    let t = ui.Theme.dark()
+    let root_bg = if s.light_theme { ui.Color.srgb(245u8, 247u8, 250u8, 1.0) } else { ui.Color.srgb(24u8, 26u8, 32u8, 1.0) }
+    let card_bg = if s.light_theme { ui.Color.srgb(255u8, 255u8, 255u8, 1.0) } else { ui.Color.srgb(34u8, 37u8, 45u8, 1.0) }
+    let border_col = if s.light_theme { ui.Color.srgb(220u8, 225u8, 232u8, 1.0) } else { ui.Color.srgb(54u8, 59u8, 70u8, 1.0) }
+    let muted_col = if s.light_theme { ui.Color.srgb(100u8, 108u8, 122u8, 1.0) } else { ui.Color.srgb(150u8, 158u8, 174u8, 1.0) }
+
+    let title_font = ui.Font.sized(20.0, ui.FACE_USER)
+    let sub_font = ui.Font.sized(13.0, ui.FACE_USER)
+    let body_font = ui.Font.sized(13.0, ui.FACE_USER)
+    let mono_font = ui.Font.sized(12.0, ui.FACE_USER)
+
+    let text_col = if s.light_theme { ui.Color.srgb(28u8, 32u8, 40u8, 1.0) } else { ui.Color.srgb(232u8, 236u8, 243u8, 1.0) }
+    let log_bg = if s.light_theme { ui.Color.srgb(246u8, 248u8, 251u8, 1.0) } else { ui.Color.srgb(27u8, 29u8, 36u8, 1.0) }
+    let root_st = v.style(ui.Style { bg: .Some(root_bg), pad: ui.Insets.all(18.0), font: sub_font, color: .Some(text_col) })
+    let card_st = v.style(ui.Style { bg: .Some(card_bg), radius: 12.0, corners: .Squircle, border_w: 1.0, border: .Some(border_col), pad: ui.Insets.all(12.0) })
+    let title_st = v.style(ui.Style { font: title_font, color: .Some(text_col) })
+    let muted_st = v.style(ui.Style { font: body_font, color: .Some(muted_col) })
+    let label_st = v.style(ui.Style { font: body_font, color: .Some(text_col) })
+    let log_st = v.style(ui.Style { font: mono_font, color: .Some(if s.light_theme { ui.Color.srgb(45u8, 52u8, 66u8, 1.0) } else { ui.Color.srgb(198u8, 205u8, 218u8, 1.0) }), bg: .Some(log_bg), pad: ui.Insets.all(10.0), radius: 8.0 })
+    let field_bg = if s.light_theme { ui.Color.srgb(255u8, 255u8, 255u8, 1.0) } else { ui.Color.srgb(24u8, 26u8, 32u8, 1.0) }
+    let field_st = v.style(ui.Style { font: body_font, color: .Some(text_col), bg: .Some(field_bg), pad: ui.Insets.xy(8.0, 5.0), radius: 6.0, border_w: 1.0, border: .Some(border_col) })
+
+    v.col("root", ui.Box { h: .Fill, gap: 12.0, style: root_st }) { mut v =>
+        // 顶栏
+        v.row("header", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
+            v.text("title", "PDF 转 Excel", title_st)
+            v.text("badge", "纯 Blood 原生界面", muted_st)
+            v.space()
+            ui.kit.button(mut v, "add_pdf", "＋ PDF", ui.kit.ButtonStyle { size: .Md }, theme, .AddPdfs)
+            ui.kit.button(mut v, "add_dir", "＋ 文件夹", ui.kit.ButtonStyle { size: .Md }, theme, .AddFolder)
+            ui.kit.button(mut v, "paste", "剪贴板导入", ui.kit.ButtonStyle { kind: .Ghost, size: .Md }, theme, .PasteFromClipboard)
+            ui.kit.button(mut v, "theme", if s.light_theme { "深色" } else { "浅色" }, ui.kit.ButtonStyle { kind: .Ghost, size: .Md }, theme, .ToggleTheme)
+        }
+
+        v.row("main", ui.Box { h: .Fill, gap: 14.0 }) { mut v =>
+            // 左栏：队列
+            v.col("queue", ui.Box { w: .Fixed { pt: 250.0 }, h: .Fill, gap: 8.0, style: card_st }) { mut v =>
+                v.row("qhead", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                    v.text("qlabel", "转换队列 (${s.items.len()})", label_st)
+                    v.space()
+                    ui.kit.button(mut v, "rm", "移除", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm, disabled: s.running || s.items.is_empty() }, theme, .RemoveSelected)
+                    ui.kit.button(mut v, "clr", "清空", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm, disabled: s.running || s.items.is_empty() }, theme, .ClearAll)
+                }
+                v.scroll("qscroll", ui.Box { h: .Fill, gap: 4.0 }) { mut v =>
+                        if s.items.is_empty() {
+                            v.text("qempty", "暂无文件\n可直接把 PDF 或文件夹拖进本窗口\n也可点「＋ PDF」或「剪贴板导入」", muted_st)
+                        }
+                    for i in 0..s.items.len() {
+                        let it = s.items[i]
+                        let sel = i == selected_idx(s)
+                        let bg_col = if sel {
+                            if s.light_theme { ui.Color.srgb(225u8, 238u8, 255u8, 1.0) } else { ui.Color.srgb(45u8, 66u8, 96u8, 1.0) }
+                        } else { ui.Color.clear() }
+                        let row_st = v.style(ui.Style { bg: .Some(bg_col), radius: 8.0, pad: ui.Insets.all(7.0), font: body_font })
+                        v.col_ix(i, ui.Box { gap: 2.0, style: row_st }) { mut v =>
+                            v.on_click(.SelectItem(i))
+                            let prefix = if it.is_dir { "[目录] " } else { "" }
+                            v.text_box("nm", "${prefix}${basename_of(it.path)}", .Fill, .Fixed { pt: 20.0 }, label_st)
+                            let st_text = if it.status == 0u64 { "待转换" }
+                                else if it.status == 1u64 { "⏳ ${it.detail}" }
+                                else if it.status == 2u64 { "✓ 已完成" }
+                                else if it.status == 3u64 { "✗ 失败" }
+                                else { "已取消" }
+                            let st_col = if it.status == 2u64 { ui.Color.srgb(34u8, 170u8, 90u8, 1.0) }
+                                else if it.status == 3u64 { ui.Color.srgb(225u8, 75u8, 75u8, 1.0) }
+                                else { muted_col }
+                            v.text("st", st_text, v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_USER), color: .Some(st_col) }))
+                        }
+                    }
+                }
+            }
+
+            // 中栏：预览 + 日志
+            let hovering = s.drop_hovering
+            v.col("center", ui.Box { h: .Fill, gap: 10.0 }) { mut v =>
+                if hovering {
+                    v.text("drophint", "松开鼠标，将 PDF / 文件夹加入转换队列", v.style(ui.Style {
+                        font: ui.Font.sized(15.0, ui.FACE_USER),
+                        color: .Some(ui.Color.srgb(230u8, 75u8, 60u8, 1.0)),
+                        pad: ui.Insets.all(6.0),
+                    }))
+                }
+                v.col("preview", ui.Box { h: .Fixed { pt: 305.0 }, gap: 6.0, style: card_st, align: .Center }) { mut v =>
+                    if !s.preview_img.is_none() {
+                        let pw = if s.preview_w > 0u64 { (s.preview_w.to_f32() * (275.0 / s.preview_h.to_f32())) } else { 275.0 }
+                        v.image("pimg", ui.Size { w: pw, h: 275.0 }, s.preview_img)
+                    } else {
+                        v.text_box("pnote", s.preview_note, .Fixed { pt: 520.0 }, .Fixed { pt: 120.0 }, muted_st)
+                        if !s.items.is_empty() && !s.items[selected_idx(s)].is_dir {
+                            ui.kit.button(mut v, "open_orig", "用系统阅读器打开原 PDF", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, theme, .OpenOriginal)
+                        }
+                    }
+                }
+                v.col("logbox", ui.Box { h: .Fill, gap: 6.0, style: card_st }) { mut v =>
+                    v.row("lhead", ui.Box { align: .Center, gap: 12.0 }) { mut v =>
+                        v.text("ltitle", "运行日志", label_st)
+                        v.space()
+                        if s.running {
+                            v.text("prog", "进度 ${s.ok_count + s.fail_count}/${s.total_count}", label_st)
+                        }
+                    }
+                    if s.total_count > 0u64 {
+                        ui.kit.progress_bar(mut v, "pbar", (s.ok_count + s.fail_count).to_f32() / s.total_count.to_f32(), 420.0, theme)
+                    }
+                    v.scroll("logscroll", ui.Box { h: .Fill, style: log_st }) { mut v =>
+                        v.text_box("logtxt", s.log_text, .Fill, .Hug, log_st)
+                    }
+                    v.row("outacts", ui.Box { gap: 8.0 }) { mut v =>
+                        ui.kit.button(mut v, "open_outs", "打开输出文件", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, theme, .OpenOutputs)
+                        ui.kit.button(mut v, "reveal_outs", "在 Finder 中显示", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, theme, .RevealOutputs)
+                    }
+                }
+            }
+
+            // 右栏：参数
+            v.col("opts", ui.Box { w: .Fixed { pt: 262.0 }, h: .Fill, gap: 6.0, style: card_st }) { mut v =>
+                v.scroll("opts_scroll", ui.Box { h: .Fill, gap: 6.0 }) { mut v =>
+                    v.text("fmt_t", "输出格式", label_st)
+                    v.row("fmt_r", ui.Box { gap: 8.0 }) { mut v =>
+                        ui.kit.button(mut v, "xlsx_b", if s.is_csv { "Excel (.xlsx)" } else { "✓ Excel (.xlsx)" }, ui.kit.ButtonStyle { kind: if s.is_csv { .Secondary } else { .Primary }, size: .Sm, fill: true }, theme, .ToggleFormat)
+                        ui.kit.button(mut v, "csv_b", if s.is_csv { "✓ CSV (.csv)" } else { "CSV (.csv)" }, ui.kit.ButtonStyle { kind: if s.is_csv { .Primary } else { .Secondary }, size: .Sm, fill: true }, theme, .ToggleFormat)
+                    }
+
+                    v.text("mode_t", "提取模式", label_st)
+                    let modes: [str; 5] = ["自动（推荐）", "TSV 坐标对齐", "布局切分", "原始文本流", "纯内置引擎"]
+                    for m in 0..5u64 {
+                        let sel_m = s.mode_idx == m
+                        ui.kit.button(mut v, "mode_${m}", modes[m], ui.kit.ButtonStyle { kind: if sel_m { .Primary } else { .Secondary }, size: .Sm, fill: true }, theme, .SetMode(m))
+                    }
+
+                    ui.kit.divider_h(mut v, "div1", theme)
+                    v.text("pages_lbl", "页码范围（如 1-3,5）", muted_st)
+                    v.field("pages_f", "页码范围（留空为全部）", s.pages, ui.FieldSpec { h: ui.Sizing.Fixed { pt: 30.0 }, style: field_st, font: .Some(body_font) }, { move txt => .SetPages(txt) })
+
+                    v.text("pw_lbl", "PDF 打开密码（无则留空）", muted_st)
+                    v.field("pw_f", "密码", s.password, ui.FieldSpec { h: ui.Sizing.Fixed { pt: 30.0 }, style: field_st, font: .Some(body_font) }, { move txt => .SetPassword(txt) })
+
+                    ui.kit.divider_h(mut v, "div2", theme)
+                    toggle_row(mut v, "one_sheet", "合并为一个工作表", s.one_sheet, .ToggleOneSheet, theme)
+                    toggle_row(mut v, "strings", "全部按文本写入", s.strings_only, .ToggleStrings, theme)
+                    toggle_row(mut v, "hdr", "首行加粗并冻结", s.header_style, .ToggleHeader, theme)
+                    toggle_row(mut v, "wid", "自动调整列宽", s.auto_width, .ToggleWidth, theme)
+                    toggle_row(mut v, "bom", "CSV 带 BOM（防乱码）", s.bom, .ToggleBom, theme)
+
+                    ui.kit.divider_h(mut v, "div3", theme)
+                    toggle_row(mut v, "same_dir", "与原文件同目录输出", s.same_dir, .ToggleSameDir, theme)
+                    if !s.same_dir {
+                        let dir_disp = if s.out_dir.is_empty() { "未选择（点击选择）" } else { basename_of(s.out_dir) }
+                        ui.kit.button(mut v, "pick_out", "输出目录：${dir_disp}", ui.kit.ButtonStyle { size: .Sm, fill: true }, theme, .PickOutDir)
+                    }
+                }
+            }
+        }
+
+        // 底部操作栏
+        v.row("footer", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
+            let summary = if s.running { "正在转换第 ${s.cur_idx + 1u64}/${s.total_count} 项…" } else if s.ok_count + s.fail_count > 0u64 { "上次结果：成功 ${s.ok_count}，失败 ${s.fail_count}" } else { "就绪" }
+            v.text("status", summary, muted_st)
+            v.space()
+            if s.running {
+                ui.kit.button(mut v, "cancel", "取消转换", ui.kit.ButtonStyle { kind: .Danger, size: .Lg }, theme, .Cancel)
+            } else {
+                ui.kit.button(mut v, "start", "开始转换", ui.kit.ButtonStyle { kind: .Primary, size: .Lg, disabled: s.items.is_empty() }, theme, .Start)
+            }
+        }
+    }
+}
+
+fn toggle_row(mut v: ui.View<GuiMsg>, key: str, label: str, on: bool, msg: GuiMsg, theme: ui.tokens.Theme) {
+    let box_txt = if on { "✓ ${label}" } else { "— ${label}" }
+    let is_light = theme is .Light
+    v.row(key, ui.Box { gap: 4.0 }) { mut v =>
+        v.button_styled("b", box_txt, v.style(ui.Style {
+            pad: ui.Insets.xy(8.0, 4.0),
+            font: ui.Font.sized(12.0, ui.FACE_USER),
+            color: .Some(if on { ui.Color.srgb(22u8, 150u8, 78u8, 1.0) } else { if is_light { ui.Color.srgb(110u8, 116u8, 128u8, 1.0) } else { ui.Color.srgb(150u8, 158u8, 174u8, 1.0) } }),
+            bg: .Some(if is_light { ui.Color.srgb(240u8, 243u8, 248u8, 1.0) } else { ui.Color.srgb(44u8, 48u8, 58u8, 1.0) }),
+            hover_bg: .Some(if is_light { ui.Color.srgb(228u8, 234u8, 242u8, 1.0) } else { ui.Color.srgb(54u8, 60u8, 72u8, 1.0) }),
+            radius: 6.0,
+        }), msg.clone())
+    }
+}
+
+/// 消费来自 .app 启动壳的「打开文件」收件箱（双击/拖拽到图标/右键打开方式）。
+fn poll_open_inbox(mut s: GuiState) needs { std.sys.Fs, std.sys.Process } {
+    if s.running { return }
+    let inbox = "/tmp/pdf2excel_open_inbox"
+    if !fs_exists(inbox) { return }
+    let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(inbox)? } catch { _ => { return } }
+    for e in entries {
+        if !e.name.starts_with("open_") && !e.name.starts_with("drop_") { continue }
+        let full = "${inbox}/${e.name}"
+        let txt = read_text_or_empty(full)
+        let paths: Vec<str> = Vec.new<str>()
+        for ln in txt.lines() {
+            let t = trim_text(ln)
+            if !t.is_empty() { paths.push(t) }
+        }
+        if !paths.is_empty() {
+            let before_len = s.items.len()
+            add_paths(mut s, paths.view_of())
+            if s.items.len() > before_len {
+                s.preview_path = ""
+                schedule_preview(mut s)
+            }
+        }
+        let rm_cmd = std.sys.command("/bin/rm")
+        std.sys.arg(mut rm_cmd, "-f")
+        std.sys.arg(mut rm_cmd, full)
+        let _rm: Result<std.sys.Output, std.sys.IoError> = try std.sys.Process.run_status(rm_cmd)
+    }
+}
+
+fn run_gui_loop_init(exe_path: str, initial_path: str) -> u8 needs { ui.WindowHost, std.sys.Process, std.sys.Fs, std.sys.Env, GuiSys, ui.desktop.DesktopSys, ui.desktop.Host } {
+    let r = ui.app.Runner.open<ui.app.Main, GuiMsg>()
+    defer r.close()
+    r.font(ui.FACE_USER, "PingFang SC", 0u8)
+    r.set_idle_wait_ms(120u64)
+
+    let work_dir = "/tmp/pdf2excel_gui_${GuiSys.getpid()}"
+    std.sys.Fs.make_dir_all(work_dir) ?? {}
+
+    let state = GuiState {
+        work_dir: work_dir.clone(),
+        exe_path: exe_path.clone(),
+    }
+    if !initial_path.is_empty() {
+        add_paths(mut state, [initial_path.clone()])
+        schedule_preview(mut state)
+    }
+
+    let opened = false
+    let clean = true
+    let next_preview_check_ns: u64 = 0u64
+    let mut_setup = attach_window_drop_target()
+    let _setup = mut_setup
+    defer { if !clean { r.abort_turn() } }
+
+    while !r.should_exit() {
+        clean = false
+        r.sh.clear()
+        r.sh.window(ui.app.MAIN, "PDF 转 Excel", 1220.0, 810.0)
+        r.reconcile_windows()
+        if !opened {
+            if !r.is_open(ui.app.MAIN) { clean = true; return 2u8 }
+            opened = true
+        }
+        // 上传待显示的预览图到 Metal 纹理
+        // 定期把后台首页预览结果载入并派发轮询消息（处理预览完成或用户手动选择后的状态刷新）
+        let now_ns = std.perf.now_ns()
+        if now_ns >= next_preview_check_ns {
+            next_preview_check_ns = now_ns + 300_000_000u64
+            attach_window_drop_target()
+            install_open_delegate()
+            let was_hover = state.drop_hovering
+            state.drop_hovering = !state.running && window_drop_is_hovering()
+            if was_hover != state.drop_hovering {
+                r.invalidate(ui.app.MAIN)
+                r.wake_now()
+            }
+            poll_open_inbox(mut state)
+            let before_note = state.preview_note.clone()
+            try_load_preview_done(mut state)
+            if state.has_pending_img {
+                let local_rgba = std.mem.take(mut state.pending_rgba)
+                let rgba_view = local_rgba.view_of()
+                let pw = state.pending_w
+                let ph = state.pending_h
+                r.with_window(ui.app.MAIN, { mut sh: ui.Window =>
+                    let img = sh.upload_image(rgba_view, pw, ph)
+                    state.preview_img = img
+                    state.preview_w = pw
+                    state.preview_h = ph
+                    state.preview_note = ""
+                    state.has_pending_img = false
+                })
+            }
+            r.invalidate(ui.app.MAIN)
+            r.wake_now()
+        }
+
+        let pump = r.begin_pre_shell()
+        loop {
+            match move pump {
+                .Done => {
+                    if r.is_post_route() { break }
+                    if r.check_quit_after_step() { clean = true; return 0u8 }
+                    let qp = r.maybe_queue_quit()
+                    if !(qp is .Done) { pump = move qp; continue }
+                    r.reconcile_wakes()
+                    r.begin_post_route()
+                    pump = r.poll_and_begin_route()
+                }
+                .Draw { slot } => {
+                    let leased = r.take_slot(slot)
+                    if move leased is .Some(lw) {
+                        defer r.restore_slot(slot, move lw)
+                        draw_gui(state, mut lw.session.scene.draft)
+                    }
+                    pump = r.after_draw()
+                }
+                .On { slot, msg } => {
+                    let sink = r.begin_on_any(slot)
+                    on_gui(mut state, move msg, mut sink)
+                    pump = r.end_on_any(slot, move sink)
+                }
+                .ShellChange { .. } => { pump = .Done }
+            }
+        }
+        clean = true
+    }
+    0u8
+}
+
+pub fn gui_main() -> u8 needs { ui.WindowHost, std.sys.Process, std.sys.Fs, std.sys.Env, GuiSys, ui.desktop.DesktopSys, ui.desktop.Host } {
+    gui_main_with_initial("")
+}
+
+pub fn gui_main_with_initial(initial_path: str) -> u8 needs { ui.WindowHost, std.sys.Process, std.sys.Fs, std.sys.Env, GuiSys, ui.desktop.DesktopSys, ui.desktop.Host } {
+    let exe = self_executable_path()
+    run_gui_loop_init(exe, initial_path)
+}

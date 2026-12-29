@@ -9,3 +9,6 @@
 /pdf2excel
 /pdf2excel-bin
 *.xlsx
+
+/macos/build/
+/*.app

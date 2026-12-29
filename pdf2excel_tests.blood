@@ -122,8 +122,14 @@ test "parse_cli 参数解析与默认值" {
     assert !r1.cfg.numbers
     assert r1.cfg.format is .Xlsx
 
+    assert r1.one_sheet
+    let r_split = parse_cli(["report.pdf", "--split-sheets"])
+    assert r_split.run
+    assert !r_split.one_sheet
+
     let r2 = parse_cli(["report.pdf", "--csv", "-m", "pure"])
     assert r2.run
+    assert r2.one_sheet
     assert r2.cfg.format is .Csv
     assert r2.cfg.mode is .Pure
 

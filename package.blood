@@ -5,8 +5,19 @@ Package {
     name: "pdf2excel"
     version: "0.1.0"
     entry: "pdf2excel.main"
+    ffi: Ffi {
+        symbols: ["getpid", "proc_pidpath", "pdf2excel_drop_*", "pdf2excel_install_open_delegate"]
+        macos: Link {
+            c_sources: ["native/drop_mac.m"]
+            c_flags: ["-fobjc-arc"]
+            frameworks: ["AppKit"]
+        }
+    }
     deps: [
         Dep { name: "pdf", source: .Blood }
         Dep { name: "zip", source: .Blood }
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true }
+        Dep { name: "ui.desktop", source: .Blood, allow_ffi: true }
     ]
 }
