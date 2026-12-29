@@ -67,3 +67,7 @@ blood test
 ```
 
 包含纯 Blood 往返测试：内存构造 PDF 解析、模型 → DOCX / Markdown / JSON / PDF（内嵌 TrueType 子集）生成后再次解析回读校验中文与表格数据。
+
+## 开源许可
+
+本项目基于 [MIT License](LICENSE) 开源，版权所有 (c) 2026 IBRANCE。
