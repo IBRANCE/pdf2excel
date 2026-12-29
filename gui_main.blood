@@ -8,6 +8,9 @@ extern service GuiSys {
     fn install_open_delegate() -> i32 = "pdf2excel_install_open_delegate"
 }
 
+/// 顶部安全区：macOS 红黄绿窗口按钮位于左上角，内容统一从这里开始，避免与按钮重叠。
+const SAFE_TOP: f32 = 54.0
+
 fn attach_window_drop_target() -> i32 needs { GuiSys } {
     GuiSys.drop_attach()
 }
@@ -30,7 +33,16 @@ fn self_executable_path() -> str needs { GuiSys } {
 }
 
 @derive(Eq)
+enum GuiPage {
+    Home
+    Work
+}
+
+@derive(Eq)
 enum GuiMsg {
+    ChooseMode(u64)
+    OpenWorkbench
+    BackHome
     AddFiles
     AddFolder
     PasteFromClipboard
@@ -50,7 +62,7 @@ enum GuiMsg {
     ToggleBom
     ToggleSameDir
     PickOutDir
-    ToggleTheme
+    SetTheme(bool)
     Start
     Cancel
     PollTick
@@ -65,6 +77,7 @@ struct GuiItem {
 }
 
 struct GuiState {
+    page: GuiPage = .Home
     items: Vec<GuiItem> = []
     selected: u64 = 0u64
     target_idx: u64 = 0u64
@@ -369,6 +382,22 @@ fn pick_files_dialog(title: str, prompt: str, dirs: bool) -> Option<Vec<str>> ne
 
 fn on_gui(mut s: GuiState, move msg: GuiMsg, mut cmds: ui.Cmds<GuiMsg>) needs { std.sys.Process, std.sys.Fs, std.sys.Env, ui.desktop.Host } {
     match msg {
+        GuiMsg.ChooseMode(idx) => {
+            let mode = conversion_mode_at(idx)
+            s.target_idx = mode.target_idx
+            s.page = .Work
+            s.preview_path = ""
+            refresh_preview(mut s)
+            append_gui_log(mut s, "[转换方式] ${mode.title} → 目标格式 ${target_label_by_index(s.target_idx)}")
+        },
+        GuiMsg.OpenWorkbench => {
+            s.page = .Work
+            s.preview_path = ""
+            refresh_preview(mut s)
+        },
+        GuiMsg.BackHome => {
+            if !s.running { s.page = .Home }
+        },
         GuiMsg.AddFiles => {
             let picked = pick_files_dialog("选择要转换的文件（支持 PDF / Word / Excel / CSV / JSON / MD / TXT）", "添加", false)
             match picked {
@@ -461,7 +490,7 @@ fn on_gui(mut s: GuiState, move msg: GuiMsg, mut cmds: ui.Cmds<GuiMsg>) needs { 
                 .None => {},
             }
         },
-        GuiMsg.ToggleTheme => { s.light_theme = !s.light_theme },
+        GuiMsg.SetTheme(light) => { s.light_theme = light },
         GuiMsg.Start => {
             if !s.running && !s.items.is_empty() {
                 if !s.same_dir && s.out_dir.is_empty() {
@@ -534,183 +563,494 @@ fn open_outputs(s: GuiState) needs { std.sys.Process, std.sys.Fs } {
     if !opened { reveal_outputs(s) }
 }
 
+/// 界面配色：深浅两套统一页面底色、卡片、描边与强调色，首页与工作台共用。
+struct GuiLook {
+    light: bool
+    bg: ui.Color
+    surface: ui.Color
+    surface_hi: ui.Color
+    border: ui.Color
+    text: ui.Color
+    muted: ui.Color
+    accent: ui.Color
+    accent_soft: ui.Color
+    ok: ui.Color
+    danger: ui.Color
+}
+
+fn gui_look(light: bool) -> GuiLook {
+    if light {
+        GuiLook {
+            light: true,
+            bg: ui.Color.srgb(243u8, 245u8, 249u8, 1.0),
+            surface: ui.Color.srgb(255u8, 255u8, 255u8, 1.0),
+            surface_hi: ui.Color.srgb(240u8, 244u8, 250u8, 1.0),
+            border: ui.Color.srgb(222u8, 227u8, 235u8, 1.0),
+            text: ui.Color.srgb(23u8, 28u8, 37u8, 1.0),
+            muted: ui.Color.srgb(104u8, 113u8, 128u8, 1.0),
+            accent: ui.Color.srgb(37u8, 99u8, 235u8, 1.0),
+            accent_soft: ui.Color.srgb(232u8, 240u8, 254u8, 1.0),
+            ok: ui.Color.srgb(22u8, 150u8, 78u8, 1.0),
+            danger: ui.Color.srgb(214u8, 62u8, 62u8, 1.0),
+        }
+    } else {
+        GuiLook {
+            light: false,
+            bg: ui.Color.srgb(19u8, 21u8, 26u8, 1.0),
+            surface: ui.Color.srgb(28u8, 31u8, 38u8, 1.0),
+            surface_hi: ui.Color.srgb(37u8, 41u8, 50u8, 1.0),
+            border: ui.Color.srgb(46u8, 51u8, 62u8, 1.0),
+            text: ui.Color.srgb(233u8, 237u8, 243u8, 1.0),
+            muted: ui.Color.srgb(147u8, 156u8, 172u8, 1.0),
+            accent: ui.Color.srgb(74u8, 133u8, 247u8, 1.0),
+            accent_soft: ui.Color.srgb(33u8, 46u8, 70u8, 1.0),
+            ok: ui.Color.srgb(56u8, 186u8, 122u8, 1.0),
+            danger: ui.Color.srgb(233u8, 92u8, 92u8, 1.0),
+        }
+    }
+}
+
+/// 首页：选择一种转换方式，进入工作台并预置对应的目标格式。
+fn draw_home(s: GuiState, mut v: ui.View<GuiMsg>) {
+    let lk = gui_look(s.light_theme)
+
+    let root_st = v.style(ui.Style { bg: .Some(lk.bg), pad: ui.Insets { left: 28.0, top: SAFE_TOP, right: 28.0, bottom: 22.0 }, font: ui.Font.sized(13.0, ui.FACE_USER), color: .Some(lk.text) })
+    let brand_st = v.style(ui.Style { bg: .Some(lk.accent), pad: ui.Insets.xy(10.0, 6.0), radius: 10.0, corners: .Squircle })
+    let brand_txt_st = v.style(ui.Style { font: ui.Font.sized(16.0, ui.FACE_USER), color: .Some(ui.Color.srgb(255u8, 255u8, 255u8, 1.0)) })
+    let app_st = v.style(ui.Style { font: ui.Font.sized(17.0, ui.FACE_USER), color: .Some(lk.text) })
+    let muted_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_USER), color: .Some(lk.muted) })
+    let hero_st = v.style(ui.Style { bg: .Some(lk.surface), radius: 16.0, corners: .Squircle, border_w: 1.0, border: .Some(lk.border), pad: ui.Insets.all(20.0) })
+    let hero_title_st = v.style(ui.Style { font: ui.Font.sized(26.0, ui.FACE_USER), color: .Some(lk.text) })
+    let sec_st = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_USER), color: .Some(lk.text) })
+    let foot_st = v.style(ui.Style { bg: .Some(lk.surface_hi), radius: 10.0, pad: ui.Insets.xy(14.0, 9.0) })
+    let queue_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_USER), color: .Some(lk.accent) })
+
+    v.col("home_root", ui.Box { h: .Fill, gap: 18.0, style: root_st }) { mut v =>
+        v.row("home_head", ui.Box { align: .Center, gap: 12.0 }) { mut v =>
+            v.row("brand", ui.Box { w: .Hug, h: .Hug, align: .Center, style: brand_st }) { mut v =>
+                v.text("g", "⇄", brand_txt_st)
+            }
+            v.col("titles", ui.Box { gap: 2.0, w: .Hug }) { mut v =>
+                v.text("app", "格式转换工具", app_st)
+                v.text("sub", "纯 Blood 引擎 · 本地解析生成 · 不上传文件", muted_st)
+            }
+            v.space()
+            v.col("theme_wrap", ui.Box { w: .Hug }) { mut v =>
+                theme_toggle(mut v, s.light_theme)
+            }
+        }
+
+        v.col("hero", ui.Box { gap: 10.0, style: hero_st }) { mut v =>
+            v.row("hero_row", ui.Box { align: .Center, gap: 18.0 }) { mut v =>
+                v.col("hero_copy", ui.Box { gap: 6.0 }) { mut v =>
+                    v.text("hero_title", "选择一种转换方式", hero_title_st)
+                    v.text("hero_sub", "解析与生成全部在本机 Blood 进程内完成，不调用任何外部转换程序。", muted_st)
+                }
+                v.space()
+                primary_button(mut v, "hero_go", "进入工作台", s.light_theme, true, .OpenWorkbench)
+            }
+            if !s.items.is_empty() {
+                v.text("hero_queue", "队列中已有 ${s.items.len()} 项待转换，进入工作台即可继续。", queue_st)
+            }
+        }
+
+        v.row("home_sec", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
+            v.text("sec_label", "常用转换方式", sec_st)
+            v.space()
+            v.text("sec_hint", "点击任意卡片即可开始", muted_st)
+        }
+
+        v.scroll("home_modes", ui.Box { h: .Fill, gap: 12.0 }) { mut v =>
+            let n = conversion_mode_count()
+            for r in 0..((n + 1u64) / 2u64) {
+                v.row_ix(r, ui.Box { gap: 12.0 }) { mut v =>
+                    let a = r * 2u64
+                    mode_card(mut v, a, s.light_theme)
+                    if a + 1u64 < n { mode_card(mut v, a + 1u64, s.light_theme) } else { v.rect("gap_fill", ui.Box { w: .Fill }) }
+                }
+            }
+        }
+
+        v.row("home_foot", ui.Box { align: .Center, gap: 10.0, style: foot_st }) { mut v =>
+            v.text("foot_l", "支持 PDF / Word / Excel / CSV / JSON / Markdown / TXT 互转", muted_st)
+            v.space()
+            v.text("foot_r", "也可以直接把文件拖入窗口", muted_st)
+        }
+    }
+}
+
+fn mode_card(mut v: ui.View<GuiMsg>, idx: u64, light: bool) {
+    let lk = gui_look(light)
+    let mode = conversion_mode_at(idx)
+    let card_st = v.style(ui.Style {
+        bg: .Some(lk.surface),
+        hover_bg: .Some(lk.surface_hi),
+        hover_border: .Some(lk.accent),
+        radius: 13.0,
+        corners: .Squircle,
+        border_w: 1.0,
+        border: .Some(lk.border),
+        pad: ui.Insets { left: 16.0, top: 14.0, right: 16.0, bottom: 14.0 },
+    })
+    let title_st = v.style(ui.Style { font: ui.Font.sized(15.0, ui.FACE_USER), color: .Some(lk.text) })
+    let detail_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_USER), color: .Some(lk.muted) })
+    let arrow_st = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_USER), color: .Some(lk.muted) })
+
+    v.col_ix(idx, ui.Box { h: .Fixed { pt: 92.0 }, gap: 8.0, style: card_st }) { mut v =>
+        v.on_click(.ChooseMode(idx))
+        v.row("head", ui.Box { align: .Center, gap: 9.0 }) { mut v =>
+            v.text("dot", "●", v.style(ui.Style { font: ui.Font.sized(9.0, ui.FACE_USER), color: .Some(lk.accent) }))
+            v.text("label", mode.title, title_st)
+            v.space()
+            chip(mut v, "from", mode.from, light)
+            v.text("go", "→", arrow_st)
+        }
+        v.text("detail", mode.detail, detail_st)
+    }
+}
+
 fn draw_gui(s: GuiState, mut v: ui.View<GuiMsg>) {
-    let theme = if s.light_theme { ui.tokens.Theme.Light } else { ui.tokens.Theme.Dark }
-    let root_bg = if s.light_theme { ui.Color.srgb(245u8, 247u8, 250u8, 1.0) } else { ui.Color.srgb(24u8, 26u8, 32u8, 1.0) }
-    let card_bg = if s.light_theme { ui.Color.srgb(255u8, 255u8, 255u8, 1.0) } else { ui.Color.srgb(34u8, 37u8, 45u8, 1.0) }
-    let border_col = if s.light_theme { ui.Color.srgb(220u8, 225u8, 232u8, 1.0) } else { ui.Color.srgb(54u8, 59u8, 70u8, 1.0) }
-    let muted_col = if s.light_theme { ui.Color.srgb(100u8, 108u8, 122u8, 1.0) } else { ui.Color.srgb(150u8, 158u8, 174u8, 1.0) }
+    if s.page is .Home { draw_home(s, mut v) } else { draw_work(s, mut v) }
+}
 
-    let title_font = ui.Font.sized(20.0, ui.FACE_USER)
-    let sub_font = ui.Font.sized(13.0, ui.FACE_USER)
+fn draw_work(s: GuiState, mut v: ui.View<GuiMsg>) {
+    let lk = gui_look(s.light_theme)
     let body_font = ui.Font.sized(13.0, ui.FACE_USER)
+    let log_ink = if s.light_theme { ui.Color.srgb(50u8, 59u8, 74u8, 1.0) } else { ui.Color.srgb(200u8, 209u8, 224u8, 1.0) }
 
-    let text_col = if s.light_theme { ui.Color.srgb(28u8, 32u8, 40u8, 1.0) } else { ui.Color.srgb(232u8, 236u8, 243u8, 1.0) }
-    let log_bg = if s.light_theme { ui.Color.srgb(246u8, 248u8, 251u8, 1.0) } else { ui.Color.srgb(27u8, 29u8, 36u8, 1.0) }
-    let root_st = v.style(ui.Style { bg: .Some(root_bg), pad: ui.Insets.all(18.0), font: sub_font, color: .Some(text_col) })
-    let card_st = v.style(ui.Style { bg: .Some(card_bg), radius: 12.0, corners: .Squircle, border_w: 1.0, border: .Some(border_col), pad: ui.Insets.all(12.0) })
-    let title_st = v.style(ui.Style { font: title_font, color: .Some(text_col) })
-    let muted_st = v.style(ui.Style { font: body_font, color: .Some(muted_col) })
-    let label_st = v.style(ui.Style { font: body_font, color: .Some(text_col) })
-    let log_st = v.style(ui.Style { font: sub_font, color: .Some(if s.light_theme { ui.Color.srgb(45u8, 52u8, 66u8, 1.0) } else { ui.Color.srgb(198u8, 205u8, 218u8, 1.0) }), bg: .Some(log_bg), pad: ui.Insets.all(10.0), radius: 8.0 })
-    let field_bg = if s.light_theme { ui.Color.srgb(255u8, 255u8, 255u8, 1.0) } else { ui.Color.srgb(24u8, 26u8, 32u8, 1.0) }
-    let field_st = v.style(ui.Style { font: body_font, color: .Some(text_col), bg: .Some(field_bg), pad: ui.Insets.xy(8.0, 5.0), radius: 6.0, border_w: 1.0, border: .Some(border_col) })
+    let root_st = v.style(ui.Style { bg: .Some(lk.bg), pad: ui.Insets { left: 20.0, top: SAFE_TOP, right: 20.0, bottom: 20.0 }, font: body_font, color: .Some(lk.text) })
+    let card_st = v.style(ui.Style { bg: .Some(lk.surface), radius: 14.0, corners: .Squircle, border_w: 1.0, border: .Some(lk.border), pad: ui.Insets.all(12.0) })
+    let panel_st = v.style(ui.Style { bg: .Some(lk.surface_hi), radius: 10.0, pad: ui.Insets.all(12.0) })
+    let h1_st = v.style(ui.Style { font: ui.Font.sized(18.0, ui.FACE_USER), color: .Some(lk.text) })
+    let h2_st = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_USER), color: .Some(lk.text) })
+    let small_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_USER), color: .Some(lk.muted) })
+    let cap_st = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_USER), color: .Some(lk.muted) })
+    let log_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_USER), color: .Some(log_ink) })
+    let field_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_USER), color: .Some(lk.text), bg: .Some(lk.bg), pad: ui.Insets.xy(9.0, 6.0), radius: 8.0, border_w: 1.0, border: .Some(lk.border) })
+    let empty_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_USER), color: .Some(lk.muted), bg: .Some(lk.surface_hi), pad: ui.Insets.all(12.0), radius: 10.0 })
+    let foot_st = v.style(ui.Style { bg: .Some(lk.surface), radius: 12.0, corners: .Squircle, border_w: 1.0, border: .Some(lk.border), pad: ui.Insets.xy(16.0, 10.0) })
+    let wide_st = v.style(ui.Style { bg: .Some(lk.surface_hi), hover_bg: .Some(lk.accent_soft), color: .Some(lk.text), font: ui.Font.aligned(12.0, ui.FACE_USER, .Left), pad: ui.Insets.xy(10.0, 8.0), radius: 8.0 })
 
     v.col("root", ui.Box { h: .Fill, gap: 12.0, style: root_st }) { mut v =>
         v.row("header", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
-            v.text("title", "格式转换工具", title_st)
-            v.text("badge", "纯 Blood 引擎 · 零第三方依赖", muted_st)
+            secondary_button(mut v, "back_home", "← 首页", s.light_theme, !s.running, .BackHome)
+            v.text("title", "格式转换工具", h1_st)
+            accent_chip(mut v, "flow", "输出 · ${target_label_by_index(s.target_idx)}", s.light_theme)
             v.space()
-            ui.kit.button(mut v, "add_files", "＋ 文件", ui.kit.ButtonStyle { size: .Md }, theme, .AddFiles)
-            ui.kit.button(mut v, "add_dir", "＋ 文件夹", ui.kit.ButtonStyle { size: .Md }, theme, .AddFolder)
-            ui.kit.button(mut v, "paste", "剪贴板导入", ui.kit.ButtonStyle { kind: .Ghost, size: .Md }, theme, .PasteFromClipboard)
-            ui.kit.button(mut v, "theme", if s.light_theme { "深色" } else { "浅色" }, ui.kit.ButtonStyle { kind: .Ghost, size: .Md }, theme, .ToggleTheme)
+            v.col("theme_wrap", ui.Box { w: .Hug }) { mut v =>
+                theme_toggle(mut v, s.light_theme)
+            }
         }
 
-        v.row("main", ui.Box { h: .Fill, gap: 14.0 }) { mut v =>
-            v.col("queue", ui.Box { w: .Fixed { pt: 252.0 }, h: .Fill, gap: 8.0, style: card_st }) { mut v =>
+        v.row("tools", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+            primary_button(mut v, "add_files", "＋ 添加文件", s.light_theme, true, .AddFiles)
+            secondary_button(mut v, "add_dir", "＋ 文件夹", s.light_theme, true, .AddFolder)
+            tiny_button(mut v, "paste", "从剪贴板导入", s.light_theme, true, .PasteFromClipboard)
+            v.space()
+            let out_hint = if s.same_dir { "输出位置：与原文件同目录" } else if s.out_dir.is_empty() { "输出位置：未选择" } else { "输出位置：${basename_of(s.out_dir)}" }
+            v.text("out_hint", out_hint, small_st)
+        }
+
+        v.row("main", ui.Box { h: .Fill, gap: 12.0 }) { mut v =>
+            v.col("queue", ui.Box { w: .Fixed { pt: 264.0 }, h: .Fill, gap: 10.0, style: card_st }) { mut v =>
                 v.row("qhead", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
-                    v.text("qlabel", "转换队列 (${s.items.len()})", label_st)
+                    v.text("qlabel", "转换队列", h2_st)
+                    chip(mut v, "qcount", "${s.items.len()}", s.light_theme)
                     v.space()
-                    ui.kit.button(mut v, "rm", "移除", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm, disabled: s.running || s.items.is_empty() }, theme, .RemoveSelected)
-                    ui.kit.button(mut v, "clr", "清空", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm, disabled: s.running || s.items.is_empty() }, theme, .ClearAll)
+                    tiny_button(mut v, "rm", "移除", s.light_theme, !s.running && !s.items.is_empty(), .RemoveSelected)
+                    tiny_button(mut v, "clr", "清空", s.light_theme, !s.running && !s.items.is_empty(), .ClearAll)
                 }
-                v.scroll("qscroll", ui.Box { h: .Fill, gap: 4.0 }) { mut v =>
+                v.scroll("qscroll", ui.Box { h: .Fill, gap: 6.0 }) { mut v =>
                     if s.items.is_empty() {
-                        v.text("qempty", "暂无文件\n可直接拖入 PDF / Word / Excel / CSV / Markdown / TXT / JSON", muted_st)
+                        v.text("qempty", "暂无文件\n把文件拖进窗口，或点击「添加文件」", empty_st)
                     }
                     for i in 0..s.items.len() {
                         let it = s.items[i]
                         let sel = i == selected_idx(s)
-                        let bg_col = if sel {
-                            if s.light_theme { ui.Color.srgb(225u8, 238u8, 255u8, 1.0) } else { ui.Color.srgb(45u8, 66u8, 96u8, 1.0) }
-                        } else { ui.Color.clear() }
-                        let row_st = v.style(ui.Style { bg: .Some(bg_col), radius: 8.0, pad: ui.Insets.all(7.0), font: body_font })
-                        v.col_ix(i, ui.Box { gap: 2.0, style: row_st }) { mut v =>
+                        let row_st = v.style(ui.Style {
+                            bg: .Some(if sel { lk.accent_soft } else { ui.Color.clear() }),
+                            hover_bg: .Some(if sel { lk.accent_soft } else { lk.surface_hi }),
+                            radius: 10.0,
+                            pad: ui.Insets.all(9.0),
+                        })
+                        let name_st = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_USER), color: .Some(if sel { lk.accent } else { lk.text }) })
+                        let st_text = if it.status == 0u64 { "待转换 → ${std.text.upper(target_ext_by_index(s.target_idx))}" }
+                            else if it.status == 1u64 { "转换中…" }
+                            else if it.status == 2u64 { "已完成" }
+                            else if it.status == 3u64 { "失败" }
+                            else { "已取消" }
+                        let st_col = if it.status == 2u64 { lk.ok }
+                            else if it.status == 3u64 { lk.danger }
+                            else if it.status == 1u64 { lk.accent }
+                            else { lk.muted }
+                        let dot_st = v.style(ui.Style { bg: .Some(st_col), corners: .Circle })
+                        let st_st = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_USER), color: .Some(st_col) })
+                        let tag = if it.is_dir { "DIR" } else { std.text.upper(file_ext_lower(it.path)) }
+                        v.col_ix(i, ui.Box { gap: 5.0, style: row_st }) { mut v =>
                             v.on_click(.SelectItem(i))
-                            let prefix = if it.is_dir { "[目录] " } else { "[${std.text.upper(file_ext_lower(it.path))}] " }
-                            v.text_box("nm", "${prefix}${basename_of(it.path)}", .Fill, .Fixed { pt: 20.0 }, label_st)
-                            let st_text = if it.status == 0u64 { "待转换 → ${target_ext_by_index(s.target_idx)}" }
-                                else if it.status == 1u64 { "转换中…" }
-                                else if it.status == 2u64 { "✓ 已完成" }
-                                else if it.status == 3u64 { "✗ 失败" }
-                                else { "已取消" }
-                            let st_col = if it.status == 2u64 { ui.Color.srgb(34u8, 170u8, 90u8, 1.0) }
-                                else if it.status == 3u64 { ui.Color.srgb(225u8, 75u8, 75u8, 1.0) }
-                                else { muted_col }
-                            v.text("st", st_text, v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_USER), color: .Some(st_col) }))
+                            v.row("n", ui.Box { align: .Center, gap: 7.0 }) { mut v =>
+                                chip(mut v, "tag", tag, s.light_theme)
+                                v.text_box("nm", basename_of(it.path), .Fill, .Fixed { pt: 20.0 }, name_st)
+                            }
+                            v.row("m", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
+                                v.rect("dot", ui.Box { w: .Fixed { pt: 6.0 }, h: .Fixed { pt: 6.0 }, style: dot_st })
+                                v.text("st", st_text, st_st)
+                                v.space()
+                            }
                         }
                     }
                 }
             }
 
-            let hovering = s.drop_hovering
-            v.col("center", ui.Box { h: .Fill, gap: 10.0 }) { mut v =>
-                if hovering {
-                    v.text("drophint", "松开鼠标，加入转换队列", v.style(ui.Style {
-                        font: ui.Font.sized(15.0, ui.FACE_USER),
-                        color: .Some(ui.Color.srgb(230u8, 75u8, 60u8, 1.0)),
-                        pad: ui.Insets.all(6.0),
-                    }))
+            v.col("center", ui.Box { h: .Fill, gap: 12.0 }) { mut v =>
+                if s.drop_hovering {
+                    v.text("drophint", "松开鼠标，把文件加入转换队列", v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_USER), color: .Some(lk.accent), bg: .Some(lk.accent_soft), pad: ui.Insets.xy(14.0, 9.0), radius: 10.0 }))
                 }
-                v.col("preview", ui.Box { h: .Fixed { pt: 310.0 }, gap: 6.0, style: card_st }) { mut v =>
-                    v.text("ptitle", s.preview_note, label_st)
-                    v.scroll("pscroll", ui.Box { h: .Fill, style: log_st }) { mut v =>
+                v.col("preview", ui.Box { h: .Fixed { pt: 320.0 }, gap: 10.0, style: card_st }) { mut v =>
+                    v.row("phead", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                        v.text_box("ptitle", s.preview_note, .Fill, .Hug, h2_st)
+                        chip(mut v, "pmode", "纯 Blood 解析", s.light_theme)
+                    }
+                    v.scroll("pscroll", ui.Box { h: .Fill, style: panel_st }) { mut v =>
                         v.text_box("ptxt", s.preview_text, .Fill, .Hug, log_st)
                     }
                     if !s.items.is_empty() && !s.items[selected_idx(s)].is_dir {
-                        ui.kit.button(mut v, "open_orig", "用系统默认程序打开原文件", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, theme, .OpenOriginal)
-                    }
-                }
-                v.col("logbox", ui.Box { h: .Fill, gap: 6.0, style: card_st }) { mut v =>
-                    v.row("lhead", ui.Box { align: .Center, gap: 12.0 }) { mut v =>
-                        v.text("ltitle", "运行日志", label_st)
-                        v.space()
-                        if s.running {
-                            v.text("prog", "进度 ${s.ok_count + s.fail_count}/${s.total_count}", label_st)
+                        v.row("pfoot", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                            tiny_button(mut v, "open_orig", "用系统默认程序打开原文件", s.light_theme, true, .OpenOriginal)
+                            v.space()
                         }
                     }
-                    if s.total_count > 0u64 {
-                        ui.kit.progress_bar(mut v, "pbar", (s.ok_count + s.fail_count).to_f32() / s.total_count.to_f32(), 420.0, theme)
+                }
+                v.col("logbox", ui.Box { h: .Fill, gap: 8.0, style: card_st }) { mut v =>
+                    v.row("lhead", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                        v.text("ltitle", "运行日志", h2_st)
+                        v.space()
+                        let prog_txt = if s.running { "进度 ${s.ok_count + s.fail_count}/${s.total_count}" } else if s.ok_count + s.fail_count > 0u64 { "成功 ${s.ok_count} · 失败 ${s.fail_count}" } else { "" }
+                        if !prog_txt.is_empty() { v.text("prog", prog_txt, small_st) }
                     }
-                    v.scroll("logscroll", ui.Box { h: .Fill, style: log_st }) { mut v =>
+                    if s.total_count > 0u64 {
+                        progress_row(mut v, "pbar", (s.ok_count + s.fail_count).to_f32() / s.total_count.to_f32(), s.light_theme)
+                    }
+                    v.scroll("logscroll", ui.Box { h: .Fill, style: panel_st }) { mut v =>
                         v.text_box("logtxt", s.log_text, .Fill, .Hug, log_st)
                     }
-                    v.row("outacts", ui.Box { gap: 8.0 }) { mut v =>
-                        ui.kit.button(mut v, "open_outs", "打开输出文件", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, theme, .OpenOutputs)
-                        ui.kit.button(mut v, "reveal_outs", "在 Finder 中显示", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, theme, .RevealOutputs)
+                    v.row("outacts", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                        tiny_button(mut v, "open_outs", "打开输出文件", s.light_theme, true, .OpenOutputs)
+                        tiny_button(mut v, "reveal_outs", "在 Finder 中显示", s.light_theme, true, .RevealOutputs)
+                        v.space()
                     }
                 }
             }
 
-            v.col("opts", ui.Box { w: .Fixed { pt: 270.0 }, h: .Fill, gap: 6.0, style: card_st }) { mut v =>
-                v.scroll("opts_scroll", ui.Box { h: .Fill, gap: 6.0 }) { mut v =>
-                    v.text("fmt_t", "转换为（输出格式）", label_st)
+            v.col("opts", ui.Box { w: .Fixed { pt: 300.0 }, h: .Fill, gap: 0.0, style: card_st }) { mut v =>
+                v.scroll("opts_scroll", ui.Box { h: .Fill, gap: 5.0 }) { mut v =>
+                    v.text("cap_fmt", "输出格式", cap_st)
                     for idx in 0..7u64 {
-                        let sel_f = s.target_idx == idx
-                        fmt_choice_button(mut v, "fmt_${idx}", target_label_by_index(idx), sel_f, s.light_theme, .SetTargetFormat(idx))
+                        fmt_choice_button(mut v, "fmt_${idx}", target_label_by_index(idx), s.target_idx == idx, s.light_theme, .SetTargetFormat(idx))
                     }
 
-                    ui.kit.divider_h(mut v, "div1", theme)
-                    v.text("pages_lbl", "PDF 页码范围（如 1-3,5）", muted_st)
-                    v.field("pages_f", "页码范围（留空为全部）", s.pages, ui.FieldSpec { h: ui.Sizing.Fixed { pt: 30.0 }, style: field_st, font: .Some(body_font) }, { move txt => .SetPages(txt) })
+                    hairline(mut v, "div1", s.light_theme)
+                    v.text("cap_pdf", "PDF 选项", cap_st)
+                    v.field("pages_f", "页码范围，如 1-3,5（留空为全部页）", s.pages, ui.FieldSpec { h: ui.Sizing.Fixed { pt: 30.0 }, style: field_st, font: .Some(ui.Font.sized(12.0, ui.FACE_USER)) }, { move txt => .SetPages(txt) })
 
-                    ui.kit.divider_h(mut v, "div2", theme)
-                    toggle_row(mut v, "one_sheet", "表格合并为一个工作表", s.one_sheet, .ToggleOneSheet, theme)
-                    toggle_row(mut v, "strings", "全部按文本写入", s.strings_only, .ToggleStrings, theme)
-                    toggle_row(mut v, "hdr", "首行加粗并冻结", s.header_style, .ToggleHeader, theme)
-                    toggle_row(mut v, "wid", "自动调整列宽", s.auto_width, .ToggleWidth, theme)
-                    toggle_row(mut v, "bom", "CSV 带 BOM（防乱码）", s.bom, .ToggleBom, theme)
+                    hairline(mut v, "div2", s.light_theme)
+                    v.text("cap_sheet", "表格选项", cap_st)
+                    switch_row(mut v, "one_sheet", "合并为一个工作表", s.one_sheet, s.light_theme, true, .ToggleOneSheet)
+                    switch_row(mut v, "strings", "全部按文本写入", s.strings_only, s.light_theme, true, .ToggleStrings)
+                    switch_row(mut v, "hdr", "首行加粗并冻结", s.header_style, s.light_theme, true, .ToggleHeader)
+                    switch_row(mut v, "wid", "自动调整列宽", s.auto_width, s.light_theme, true, .ToggleWidth)
+                    switch_row(mut v, "bom", "CSV 写入 BOM", s.bom, s.light_theme, true, .ToggleBom)
 
-                    ui.kit.divider_h(mut v, "div3", theme)
-                    toggle_row(mut v, "same_dir", "与原文件同目录输出", s.same_dir, .ToggleSameDir, theme)
+                    hairline(mut v, "div3", s.light_theme)
+                    v.text("cap_out", "输出位置", cap_st)
+                    switch_row(mut v, "same_dir", "与原文件同目录", s.same_dir, s.light_theme, true, .ToggleSameDir)
                     if !s.same_dir {
-                        let dir_disp = if s.out_dir.is_empty() { "未选择（点击选择）" } else { basename_of(s.out_dir) }
-                        ui.kit.button(mut v, "pick_out", "输出目录：${dir_disp}", ui.kit.ButtonStyle { size: .Sm, fill: true }, theme, .PickOutDir)
+                        let dir_disp = if s.out_dir.is_empty() { "选择输出目录…" } else { basename_of(s.out_dir) }
+                        v.button_box("pick_out", "目录：${dir_disp}", .Fill, .Hug, wide_st, .PickOutDir)
                     }
                 }
             }
         }
 
-        v.row("footer", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
+        v.row("footer", ui.Box { align: .Center, gap: 12.0, style: foot_st }) { mut v =>
             let target_disp = target_label_by_index(s.target_idx)
-            let summary = if s.running { "正在转换第 ${s.cur_idx + 1u64}/${s.total_count} 项（目标：${target_disp}）…" } else if s.ok_count + s.fail_count > 0u64 { "上次结果：成功 ${s.ok_count}，失败 ${s.fail_count}" } else { "当前目标格式：${target_disp}" }
-            v.text("status", summary, muted_st)
+            let summary = if s.running { "正在转换第 ${s.cur_idx + 1u64}/${s.total_count} 项 · 目标 ${target_disp}" } else if s.ok_count + s.fail_count > 0u64 { "上次结果：成功 ${s.ok_count} · 失败 ${s.fail_count}" } else { "当前目标格式：${target_disp}" }
+            v.text("status", summary, small_st)
             v.space()
             if s.running {
-                ui.kit.button(mut v, "cancel", "取消转换", ui.kit.ButtonStyle { kind: .Danger, size: .Lg }, theme, .Cancel)
+                danger_button(mut v, "cancel", "取消转换", s.light_theme, .Cancel)
             } else {
-                ui.kit.button(mut v, "start", "开始转换", ui.kit.ButtonStyle { kind: .Primary, size: .Lg, disabled: s.items.is_empty() }, theme, .Start)
+                primary_button(mut v, "start", "开始转换", s.light_theme, !s.items.is_empty(), .Start)
             }
         }
     }
 }
 
+/// 输出格式条目：选中时用强调色描边 + 浅底，未选中只保留悬停底。
 fn fmt_choice_button(mut v: ui.View<GuiMsg>, key: str, label: str, selected: bool, light: bool, msg: GuiMsg) {
-    let fg = if selected { ui.Color.srgb(255u8, 255u8, 255u8, 1.0) } else if light { ui.Color.srgb(40u8, 46u8, 58u8, 1.0) } else { ui.Color.srgb(220u8, 226u8, 238u8, 1.0) }
-    let bg = if selected { ui.Color.srgb(37u8, 99u8, 235u8, 1.0) } else if light { ui.Color.srgb(240u8, 243u8, 248u8, 1.0) } else { ui.Color.srgb(44u8, 48u8, 58u8, 1.0) }
-    v.button_styled(key, label, v.style(ui.Style {
-        pad: ui.Insets.xy(10.0, 7.0),
-        font: ui.Font.sized(13.0, ui.FACE_USER),
-        color: .Some(fg),
-        bg: .Some(bg),
-        hover_bg: .Some(if selected { bg } else { if light { ui.Color.srgb(228u8, 234u8, 242u8, 1.0) } else { ui.Color.srgb(58u8, 64u8, 78u8, 1.0) } }),
-        radius: 7.0,
-    }), msg.clone())
+    let lk = gui_look(light)
+    let st = v.style(ui.Style {
+        bg: .Some(if selected { lk.accent_soft } else { ui.Color.clear() }),
+        hover_bg: .Some(if selected { lk.accent_soft } else { lk.surface_hi }),
+        color: .Some(if selected { lk.accent } else { lk.text }),
+        font: ui.Font.aligned(13.0, ui.FACE_USER, .Left),
+        pad: ui.Insets.xy(12.0, 5.0),
+        radius: 8.0,
+        border_w: if selected { 1.0 } else { 0.0 },
+        border: .Some(if selected { lk.accent } else { ui.Color.clear() }),
+    })
+    v.button_box(key, label, .Fill, .Hug, st, msg.clone())
 }
 
-fn toggle_row(mut v: ui.View<GuiMsg>, key: str, label: str, on: bool, msg: GuiMsg, theme: ui.tokens.Theme) {
-    let box_txt = if on { "✓ ${label}" } else { "— ${label}" }
-    let is_light = theme is .Light
-    v.row(key, ui.Box { gap: 4.0 }) { mut v =>
-        v.button_styled("b", box_txt, v.style(ui.Style {
-            pad: ui.Insets.xy(8.0, 4.0),
-            font: ui.Font.sized(12.0, ui.FACE_USER),
-            color: .Some(if on { ui.Color.srgb(22u8, 150u8, 78u8, 1.0) } else { if is_light { ui.Color.srgb(110u8, 116u8, 128u8, 1.0) } else { ui.Color.srgb(150u8, 158u8, 174u8, 1.0) } }),
-            bg: .Some(if is_light { ui.Color.srgb(240u8, 243u8, 248u8, 1.0) } else { ui.Color.srgb(44u8, 48u8, 58u8, 1.0) }),
-            hover_bg: .Some(if is_light { ui.Color.srgb(228u8, 234u8, 242u8, 1.0) } else { ui.Color.srgb(54u8, 60u8, 72u8, 1.0) }),
-            radius: 6.0,
-        }), msg.clone())
+/// 开关行：左侧文案，右侧自绘胶囊开关（开=强调色，关=描边色）。
+fn switch_row(mut v: ui.View<GuiMsg>, key: str, label: str, on: bool, light: bool, enabled: bool, msg: GuiMsg) {
+    let lk = gui_look(light)
+    let row_st = v.style(ui.Style { hover_bg: .Some(lk.surface_hi), radius: 8.0, pad: ui.Insets.xy(10.0, 6.0) })
+    let label_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_USER), color: .Some(if enabled { lk.text } else { lk.muted }), opacity: if enabled { 1.0 } else { 0.6 } })
+    let track_st = v.style(ui.Style { bg: .Some(if on { lk.accent } else { lk.border }), corners: .Capsule, pad: ui.Insets.all(3.0) })
+    let knob_st = v.style(ui.Style { bg: .Some(ui.Color.srgb(255u8, 255u8, 255u8, 1.0)), corners: .Capsule })
+
+    v.row(key, ui.Box { h: .Fixed { pt: 26.0 }, align: .Center, style: row_st }) { mut v =>
+        v.on_click(msg.clone())
+        v.text("l", label, label_st)
+        v.space()
+        v.stack("tr", ui.Box { w: .Fixed { pt: 34.0 }, h: .Fixed { pt: 19.0 }, style: track_st }) { mut v =>
+            v.row("in", ui.Box { h: .Fill, align: .Center }) { mut v =>
+                if on { v.spacer("sa", .Fill, .Fill) }
+                v.rect("knob", ui.Box { w: .Fixed { pt: 13.0 }, h: .Fixed { pt: 13.0 }, style: knob_st })
+                if !on { v.spacer("sb", .Fill, .Fill) }
+            }
+        }
+    }
+}
+
+/// 细分隔线：与卡片描边同色，避免系统主题带来的高对比横线。
+fn hairline(mut v: ui.View<GuiMsg>, key: str, light: bool) {
+    let lk = gui_look(light)
+    let st = v.style(ui.Style { bg: .Some(lk.border) })
+    v.rect(key, ui.Box { h: .Fixed { pt: 1.0 }, style: st })
+}
+
+/// 强调色标签：用于当前输出格式等需要突出的信息。
+fn accent_chip(mut v: ui.View<GuiMsg>, key: str, label: str, light: bool) {
+    let lk = gui_look(light)
+    let box_st = v.style(ui.Style { bg: .Some(lk.accent_soft), pad: ui.Insets.xy(8.0, 3.0), radius: 5.0 })
+    let txt_st = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_USER), color: .Some(lk.accent) })
+    v.row(key, ui.Box { w: .Hug, h: .Hug, align: .Center, style: box_st }) { mut v =>
+        v.text("t", label, txt_st)
+    }
+}
+
+/// 深浅主题切换：自绘分段按钮，选中项用强调色。
+fn theme_toggle(mut v: ui.View<GuiMsg>, light: bool) {
+    let lk = gui_look(light)
+    let wrap_st = v.style(ui.Style { bg: .Some(lk.surface_hi), pad: ui.Insets.all(3.0), radius: 9.0 })
+    v.row("theme_sw", ui.Box { w: .Hug, h: .Hug, gap: 2.0, align: .Center, style: wrap_st }) { mut v =>
+        theme_option(mut v, "dark", "深色", !light, light, .SetTheme(false))
+        theme_option(mut v, "light", "浅色", light, light, .SetTheme(true))
+    }
+}
+
+fn theme_option(mut v: ui.View<GuiMsg>, key: str, label: str, active: bool, light: bool, msg: GuiMsg) {
+    let lk = gui_look(light)
+    let st = v.style(ui.Style {
+        bg: .Some(if active { lk.accent } else { ui.Color.clear() }),
+        hover_bg: .Some(if active { lk.accent } else { lk.surface }),
+        color: .Some(if active { ui.Color.srgb(255u8, 255u8, 255u8, 1.0) } else { lk.muted }),
+        font: ui.Font.sized(12.0, ui.FACE_USER),
+        pad: ui.Insets.xy(12.0, 5.0),
+        radius: 7.0,
+    })
+    v.button_styled(key, label, st, msg.clone())
+}
+
+fn primary_button(mut v: ui.View<GuiMsg>, key: str, label: str, light: bool, enabled: bool, msg: GuiMsg) {
+    let lk = gui_look(light)
+    let st = v.style(ui.Style {
+        bg: .Some(lk.accent),
+        hover_bg: .Some(if light { ui.Color.srgb(28u8, 76u8, 188u8, 1.0) } else { ui.Color.srgb(96u8, 150u8, 252u8, 1.0) }),
+        color: .Some(ui.Color.srgb(255u8, 255u8, 255u8, 1.0)),
+        font: ui.Font.sized(13.0, ui.FACE_USER),
+        pad: ui.Insets.xy(16.0, 9.0),
+        radius: 9.0,
+        corners: .Squircle,
+        opacity: if enabled { 1.0 } else { 0.45 },
+    })
+    v.button_styled(key, label, st, msg.clone())
+}
+
+fn secondary_button(mut v: ui.View<GuiMsg>, key: str, label: str, light: bool, enabled: bool, msg: GuiMsg) {
+    let lk = gui_look(light)
+    let st = v.style(ui.Style {
+        bg: .Some(lk.surface),
+        hover_bg: .Some(lk.surface_hi),
+        hover_border: .Some(lk.accent),
+        color: .Some(lk.text),
+        font: ui.Font.sized(13.0, ui.FACE_USER),
+        pad: ui.Insets.xy(14.0, 8.0),
+        radius: 9.0,
+        corners: .Squircle,
+        border_w: 1.0,
+        border: .Some(lk.border),
+        opacity: if enabled { 1.0 } else { 0.45 },
+    })
+    v.button_styled(key, label, st, msg.clone())
+}
+
+fn danger_button(mut v: ui.View<GuiMsg>, key: str, label: str, light: bool, msg: GuiMsg) {
+    let lk = gui_look(light)
+    let st = v.style(ui.Style {
+        bg: .Some(lk.danger),
+        hover_bg: .Some(if light { ui.Color.srgb(180u8, 44u8, 44u8, 1.0) } else { ui.Color.srgb(248u8, 118u8, 118u8, 1.0) }),
+        color: .Some(ui.Color.srgb(255u8, 255u8, 255u8, 1.0)),
+        font: ui.Font.sized(13.0, ui.FACE_USER),
+        pad: ui.Insets.xy(16.0, 9.0),
+        radius: 9.0,
+        corners: .Squircle,
+    })
+    v.button_styled(key, label, st, msg.clone())
+}
+
+fn tiny_button(mut v: ui.View<GuiMsg>, key: str, label: str, light: bool, enabled: bool, msg: GuiMsg) {
+    let lk = gui_look(light)
+    let st = v.style(ui.Style {
+        bg: .Some(ui.Color.clear()),
+        hover_bg: .Some(lk.surface_hi),
+        color: .Some(lk.muted),
+        font: ui.Font.sized(12.0, ui.FACE_USER),
+        pad: ui.Insets.xy(8.0, 5.0),
+        radius: 7.0,
+        opacity: if enabled { 1.0 } else { 0.4 },
+    })
+    v.button_styled(key, label, st, msg.clone())
+}
+
+fn chip(mut v: ui.View<GuiMsg>, key: str, label: str, light: bool) {
+    let lk = gui_look(light)
+    let box_st = v.style(ui.Style { bg: .Some(lk.surface_hi), pad: ui.Insets.xy(7.0, 3.0), radius: 5.0 })
+    let txt_st = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_USER), color: .Some(lk.muted) })
+    v.row(key, ui.Box { w: .Hug, h: .Hug, align: .Center, style: box_st }) { mut v =>
+        v.text("t", label, txt_st)
+    }
+}
+
+/// 进度条：按比例分配两列宽度，颜色跟随强调色，自动铺满父容器。
+fn progress_row(mut v: ui.View<GuiMsg>, key: str, value: f32, light: bool) {
+    let lk = gui_look(light)
+    let clamped = if !std.f32.is_finite(value) { 0.0 } else if value < 0.0 { 0.0 } else if value > 1.0 { 1.0 } else { value }
+    let rest = 1.0 - clamped
+    let cols: [ui.GridTrack] = if clamped <= 0.0 {
+        [.Fixed { pt: 0.0 }, .Fr { n: 1.0 }]
+    } else if rest <= 0.0 {
+        [.Fr { n: 1.0 }, .Fixed { pt: 0.0 }]
+    } else {
+        [.Fr { n: clamped }, .Fr { n: rest }]
+    }
+    let track_st = v.style(ui.Style { bg: .Some(lk.border), corners: .Capsule })
+    let fill_st = v.style(ui.Style { bg: .Some(lk.accent), corners: .Capsule })
+    v.grid(key, ui.Box { h: .Fixed { pt: 6.0 }, style: track_st }, cols) { mut v =>
+        v.rect("fill", ui.Box { h: .Fill, style: fill_st })
+        v.rect("rest", ui.Box { h: .Fill })
     }
 }
 
@@ -733,6 +1073,7 @@ fn poll_open_inbox(mut s: GuiState) needs { std.sys.Fs, std.sys.Process } {
             let before_len = s.items.len()
             add_paths(mut s, paths.view_of())
             if s.items.len() > before_len {
+                s.page = .Work
                 s.preview_path = ""
                 refresh_preview(mut s)
             }
@@ -755,6 +1096,7 @@ fn run_gui_loop_init(exe_path: str, initial_path: str) -> u8 needs { ui.WindowHo
 
     let state = GuiState { work_dir: work_dir.clone(), exe_path: exe_path.clone() }
     if !initial_path.is_empty() {
+        state.page = .Work
         add_paths(mut state, [initial_path.clone()])
         refresh_preview(mut state)
     }

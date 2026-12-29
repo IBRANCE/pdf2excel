@@ -20,7 +20,8 @@
 ## 原生 macOS 图形界面
 
 - 纯 Blood 原生界面（`pkg/ui` Metal 渲染 + CoreText 苹方字体 + `ui.desktop` 系统对话框/通知），单进程、单 Dock 图标。
-- 支持拖拽 PDF / Word / Excel / CSV / JSON / Markdown / TXT 文件或文件夹直接进窗口，拖入时高亮提示。
+- **首页转换方式选择**：启动即展示常用转换方式卡片（PDF → Excel / Word / Markdown / 纯文本、文档 → PDF、表格 → CSV、JSON → Excel、任意格式 → JSON），点选后进入工作台并预置对应输出格式，工作台可随时「← 首页」返回。
+- 支持拖拽 PDF / Word / Excel / CSV / JSON / Markdown / TXT 文件或文件夹直接进窗口，拖入时高亮提示（拖入会自动进入工作台）。
 - 选中文件即刻显示**纯 Blood 内容预览**（标题、段落、表格行列预览），无需外部渲染进程。
 - 支持「打开方式」、拖到 `.app` 或 Dock 图标载入；后台非阻塞转换、实时进度条与日志、完成后发送 macOS 通知。
 

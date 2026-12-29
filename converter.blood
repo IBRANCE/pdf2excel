@@ -34,6 +34,30 @@ pub fn target_ext_by_index(idx: u64) -> str {
     target_format_at(idx)
 }
 
+/// 首页「转换方式」：沿用已有的 7 种输出格式，只做面向场景的组合与说明。
+pub struct ConversionMode {
+    pub title: str = ""
+    pub detail: str = ""
+    pub from: str = ""
+    /// 复用 target_* 系列的输出格式索引（0 xlsx / 1 docx / 2 pdf / 3 csv / 4 md / 5 txt / 6 json）
+    pub target_idx: u64 = 0u64,
+}
+
+pub fn conversion_mode_count() -> u64 { 8u64 }
+
+pub fn conversion_mode_at(idx: u64) -> ConversionMode {
+    match idx {
+        1u64 => ConversionMode { title: "PDF → Word", detail: "提取段落与表格，生成可编辑的 Word 文档。", from: "PDF", target_idx: 1u64 },
+        2u64 => ConversionMode { title: "PDF → Markdown", detail: "按标题与表格结构输出 GFM Markdown。", from: "PDF", target_idx: 4u64 },
+        3u64 => ConversionMode { title: "PDF → 纯文本", detail: "只保留文字内容，适合检索与分发。", from: "PDF", target_idx: 5u64 },
+        4u64 => ConversionMode { title: "文档 → PDF", detail: "Word / Markdown / 文本转 PDF，内嵌中文字体。", from: "DOCX / MD / TXT", target_idx: 2u64 },
+        5u64 => ConversionMode { title: "表格 → CSV", detail: "表格数据导出为带 BOM 的 CSV，避免乱码。", from: "XLSX / CSV / JSON", target_idx: 3u64 },
+        6u64 => ConversionMode { title: "JSON → Excel", detail: "JSON 数组整理为工作表，自动识别表头。", from: "JSON", target_idx: 0u64 },
+        7u64 => ConversionMode { title: "任意格式 → JSON", detail: "统一导出为结构化 JSON 文档模型。", from: "全部格式", target_idx: 6u64 },
+        _ => ConversionMode { title: "PDF → Excel", detail: "重建 PDF 表格，多页自动合并到工作表。", from: "PDF", target_idx: 0u64 },
+    }
+}
+
 pub fn target_label_by_index(idx: u64) -> str {
     if idx >= 7u64 { return "Excel (.xlsx)" }
     target_label_at(idx)
