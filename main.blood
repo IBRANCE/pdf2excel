@@ -290,6 +290,14 @@ fn collect_convertible_files(dir_path: str) -> Vec<str> needs { std.sys.Fs } fai
 pub fn main() -> u8 needs { std.sys.Host } {
     provide { std.sys.Host } {
         let args = std.os.args()
+        // 工具箱子命令先在顶部接管（工具需要多个位置参数，独立于单输入转换的参数解析）
+        if !args.is_empty() && tool_is_subcommand(args[0]) {
+            let rest: Vec<str> = Vec.new<str>()
+            for i in 1u64..args.len() {
+                rest.push(args[i].clone())
+            }
+            return main_tool(args[0].clone(), rest.view_of())
+        }
         // 无参数启动或 --gui 时直接进入纯 Blood 原生 GUI
         if args.is_empty() || (args.len() == 1u64 && args[0] == "--gui") {
             return provide { GuiSys, ui.WindowHost, ui.desktop.DesktopSys, ui.desktop.Host.Live } {

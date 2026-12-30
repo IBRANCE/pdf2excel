@@ -1,0 +1,442 @@
+namespace pdf2excel
+
+// 工具箱界面：首页「工具箱」卡片，以及所有工具共用的工具页骨架
+//（输入列表 + 参数区 + 运行 + 结果/日志）。工具一律通过 CLI 子命令执行，
+// 复用 start_gui_job，因此继承串行队列、日志、取消与系统通知。
+
+fn tool_card(mut v: ui.View<GuiMsg>, idx: u64, light: bool) {
+    let lk = gui_look(light)
+    let spec = tool_at(idx)
+    let card_st = v.style(ui.Style {
+        bg: .Some(lk.surface),
+        hover_bg: .Some(lk.surface_hi),
+        hover_border: .Some(lk.accent),
+        radius: 13.0,
+        corners: .Squircle,
+        border_w: 1.0,
+        border: .Some(lk.border),
+        pad: ui.Insets { left: 16.0, top: 12.0, right: 16.0, bottom: 12.0 },
+    })
+    let title_st = v.style(ui.Style { font: ui.Font.sized(15.0, ui.FACE_USER), color: .Some(lk.text) })
+    let detail_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_USER), color: .Some(lk.muted) })
+
+    v.col_ix(idx + 40u64, ui.Box { h: .Fixed { pt: 88.0 }, gap: 7.0, style: card_st }) { mut v =>
+        v.on_click(.ChooseTool(idx))
+        v.row("head", ui.Box { align: .Center, gap: 9.0 }) { mut v =>
+            v.text("dot", "●", v.style(ui.Style { font: ui.Font.sized(9.0, ui.FACE_USER), color: .Some(lk.ok) }))
+            v.text("label", spec.title, title_st)
+            v.space()
+            chip(mut v, "cat", spec.category, light)
+        }
+        v.text("detail", spec.detail, detail_st)
+    }
+}
+
+/// 工具页面的输出目标（复用首页/工作台的输出位置设置）。
+fn tool_out_dir(s: GuiState) -> str {
+    if !s.same_dir && !s.out_dir.is_empty() { return s.out_dir.clone() }
+    ""
+}
+
+fn tool_input_paths(s: GuiState) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    for it in s.items { out.push(it.path.clone()) }
+    out
+}
+
+fn tool_can_run(s: GuiState, idx: u64) -> bool {
+    if s.running { return false }
+    let id = tool_at(idx).id
+    let n = s.items.len()
+    if id == "pdf-merge" { return n >= 2u64 }
+    if id == "pdf-split" {
+        if n < 1u64 { return false }
+        return s.tool.split_mode == 1u64 || !std.text.trim(s.tool.pages).is_empty()
+    }
+    if id == "text" { return !s.tool.text.is_empty() || n >= 1u64 }
+    n >= 1u64
+}
+
+fn tool_status_line(s: GuiState, idx: u64) -> str {
+    let id = tool_at(idx).id
+    if s.running { return "正在执行…" }
+    if id == "pdf-merge" && s.items.len() < 2u64 { return "至少需要 2 个 PDF 才会合并" }
+    if id == "pdf-split" && s.tool.split_mode != 1u64 && std.text.trim(s.tool.pages).is_empty() { return "请填写页码范围，或改为「每页一个文件」" }
+    if id == "text" && s.tool.text.is_empty() && s.items.is_empty() { return "请粘贴文本，或添加文本文件" }
+    if id == "pdf-info" || id == "hash" { return "输入 ${s.items.len()} 项 · 只读诊断" }
+    "输入 ${s.items.len()} 项 · 输出：${if tool_out_dir(s).is_empty() { "输入所在目录" } else { basename_of(tool_out_dir(s)) }}"
+}
+
+/// 组装 GUI 子进程使用的 CLI 参数（与直接调用 CLI 完全一致）。
+fn build_tool_cli_args(s: GuiState) -> Vec<str> needs { std.sys.Fs } {
+    let idx = s.tool_idx
+    let id = tool_at(idx).id
+    let paths = tool_input_paths(s)
+    let dir = tool_out_dir(s)
+    let args: Vec<str> = Vec.new<str>()
+    args.push(tool_cli_command(idx, s.tool))
+
+    if id == "text" && !s.tool.text.is_empty() {
+        let inline_path = "${s.work_dir}/tool_text_input.txt"
+        std.sys.Fs.write(inline_path.clone(), std.bytes.of_str(s.tool.text)) ?? {}
+        args.push("--op")
+        args.push(text_op_id(s.tool.text_op))
+        if !dir.is_empty() {
+            args.push("-o")
+            args.push("${dir}/text_${text_op_id(s.tool.text_op)}.txt")
+        }
+        args.push(inline_path)
+        return args
+    }
+
+    if id == "pdf-merge" {
+        if !dir.is_empty() {
+            args.push("-o")
+            args.push("${dir}/合并结果.pdf")
+        }
+        for p in paths { args.push(p.clone()) }
+        return args
+    }
+    if id == "pdf-split" {
+        if !paths.is_empty() { args.push(paths[0].clone()) }
+        if s.tool.split_mode == 1u64 {
+            if !dir.is_empty() {
+                args.push("-o")
+                args.push(dir.clone())
+            }
+            args.push("--each-page")
+        } else if s.tool.split_mode == 2u64 {
+            args.push("--delete-pages")
+        }
+        let pages = std.text.trim(s.tool.pages)
+        if !pages.is_empty() {
+            args.push("--pages")
+            args.push(pages.clone())
+        }
+        return args
+    }
+    if id == "pdf-info" {
+        if !paths.is_empty() { args.push(paths[0].clone()) }
+        return args
+    }
+    if id == "table" {
+        args.push("--op")
+        args.push(table_op_id(s.tool.table_op))
+        let cols = std.text.trim(s.tool.cols)
+        if s.tool.table_op == 4u64 || s.tool.table_op == 5u64 {
+            if !cols.is_empty() {
+                args.push("--cols")
+                args.push(cols.clone())
+            }
+        }
+        if s.tool.table_op == 5u64 {
+            if s.tool.desc { args.push("--desc") }
+            if s.tool.numeric { args.push("--numeric") }
+        }
+        if !dir.is_empty() {
+            args.push("-o")
+            args.push(if s.tool.table_op == 2u64 { dir.clone() } else { "${dir}/表格结果_${table_op_id(s.tool.table_op)}.xlsx" })
+        }
+        for p in paths { args.push(p.clone()) }
+        return args
+    }
+    if id == "image" {
+        if s.tool.image_format != 0u64 {
+            args.push("--format")
+            args.push(image_format_ext(s.tool.image_format))
+        }
+        args.push("--quality")
+        args.push("${s.tool.quality}")
+        let mw = std.text.trim(s.tool.max_width)
+        if !mw.is_empty() {
+            args.push("--max-width")
+            args.push(mw.clone())
+        }
+        let mh = std.text.trim(s.tool.max_height)
+        if !mh.is_empty() {
+            args.push("--max-height")
+            args.push(mh.clone())
+        }
+        if !dir.is_empty() {
+            args.push("-o")
+            args.push(dir.clone())
+        }
+        for p in paths { args.push(p.clone()) }
+        return args
+    }
+    if id == "zip" {
+        if s.tool.zip_mode == 1u64 {
+            if !paths.is_empty() { args.push(paths[0].clone()) }
+            if !dir.is_empty() {
+                args.push("-o")
+                args.push(dir.clone())
+            }
+        } else {
+            if !dir.is_empty() {
+                args.push("-o")
+                args.push("${dir}/打包结果.zip")
+            }
+            for p in paths { args.push(p.clone()) }
+        }
+        return args
+    }
+    if id == "hash" {
+        args.push("--algo")
+        args.push(hash_algo_id(s.tool.hash_algo))
+        let expect = std.text.trim(s.tool.expect)
+        if !expect.is_empty() {
+            args.push("--expect")
+            args.push(expect.clone())
+        }
+        for p in paths { args.push(p.clone()) }
+        return args
+    }
+    // 兜底（文本工具带文件输入）
+    args.push("--op")
+    args.push(text_op_id(s.tool.text_op))
+    for p in paths { args.push(p.clone()) }
+    args
+}
+
+fn paste_clipboard_text(work_dir: str) -> str needs { std.sys.Process, std.sys.Fs } {
+    let target = "${work_dir}/clip.txt"
+    let cmd = std.sys.command("/bin/sh")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "/usr/bin/pbpaste > ${sh_quote(target)} 2>/dev/null")
+    let _r: Result<std.sys.Output, std.sys.IoError> = try std.sys.Process.run_status(cmd)
+    read_text_or_empty(target)
+}
+
+fn run_tool_now(mut s: GuiState, mut cmds: ui.Cmds<GuiMsg>) needs { std.sys.Fs, std.sys.Process, ui.desktop.Host } {
+    let idx = s.tool_idx
+    if !tool_can_run(s, idx) {
+        append_gui_log(mut s, "[提示] ${tool_status_line(s, idx)}")
+        return
+    }
+    let args = build_tool_cli_args(s)
+    s.running = true
+    s.cancelled = false
+    s.ok_count = 0u64
+    s.fail_count = 0u64
+    s.total_count = 1u64
+    s.cur_idx = 0u64
+    s.log_text = "开始执行：${tool_at(idx).title}…"
+    append_gui_log(mut s, "[工具] ${tool_at(idx).title}（子命令 ${args[0]}）")
+    match start_gui_job(s.work_dir, s.exe_path, args.view_of()) {
+        .Ok(_) => { cmds.after(std.time.millis(120), .PollTick) },
+        .Err(msg) => {
+            s.running = false
+            s.fail_count = 1u64
+            append_gui_log(mut s, "[失败] ${msg}")
+        },
+    }
+}
+
+fn poll_tool_job(mut s: GuiState, mut cmds: ui.Cmds<GuiMsg>) needs { std.sys.Process, std.sys.Fs, ui.desktop.Host } {
+    if !s.running { return }
+    if !fs_exists("${s.work_dir}/done") {
+        cmds.after(std.time.millis(150), .PollTick)
+        return
+    }
+    let code = trim_text(read_text_or_empty("${s.work_dir}/done"))
+    let full_log = trim_text(read_text_or_empty("${s.work_dir}/run.log"))
+    s.running = false
+    let ok = code == "0"
+    s.ok_count = if ok { 1u64 } else { 0u64 }
+    s.fail_count = if ok { 0u64 } else { 1u64 }
+    if !full_log.is_empty() { append_gui_log(mut s, full_log) }
+    let summary = if ok { "工具执行完成" } else { "工具执行失败（退出码 ${code}）" }
+    append_gui_log(mut s, "──── ${summary} ────")
+    let _n: Result<(), ui.desktop.Error> = try ui.desktop.notify(ui.desktop.Notification {
+        title: tool_at(s.tool_idx).title,
+        body: summary,
+        subtitle: .None,
+        identifier: .None,
+    })
+}
+
+/// 一个工具的参数面板（每个工具自己的控件，共用页骨架）。
+fn tool_params(mut v: ui.View<GuiMsg>, idx: u64, s: GuiState) {
+    let light = s.light_theme
+    let lk = gui_look(light)
+    let hint_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_USER), color: .Some(lk.muted) })
+    let cap_st = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_USER), color: .Some(lk.muted) })
+    let field_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_USER), color: .Some(lk.text), bg: .Some(lk.bg), pad: ui.Insets.xy(9.0, 6.0), radius: 8.0, border_w: 1.0, border: .Some(lk.border) })
+    let wide_st = v.style(ui.Style { bg: .Some(lk.surface_hi), hover_bg: .Some(lk.accent_soft), color: .Some(lk.text), font: ui.Font.aligned(12.0, ui.FACE_USER, .Left), pad: ui.Insets.xy(10.0, 8.0), radius: 8.0 })
+    let id = tool_at(idx).id
+
+    if id == "pdf-merge" {
+        v.text("mg_hint", "按下方输入列表的顺序合并。想调整顺序时，移除后按新顺序重新添加即可。", hint_st)
+    } else if id == "pdf-split" {
+        v.text("sp_cap", "拆分方式", cap_st)
+        for m in 0u64..3u64 {
+            fmt_choice_button(mut v, "spm_${m}", split_mode_label(m), s.tool.split_mode == m, light, .ToolSplitMode(m))
+        }
+        if s.tool.split_mode != 1u64 {
+            v.text("sp_pages_cap", "页码范围，如 1-3,5", cap_st)
+            v.field("sp_pages_f", "1-3,5", s.tool.pages, ui.FieldSpec { h: ui.Sizing.Fixed { pt: 30.0 }, style: field_st, font: .Some(ui.Font.sized(12.0, ui.FACE_USER)) }, { move txt => .ToolSetPages(txt) })
+        }
+    } else if id == "pdf-info" {
+        v.text("info_hint", "输出页数、PDF 版本、对象/流统计、结构校验结果、表格数与逐页词数。只读诊断，不会修改文件。", hint_st)
+    } else if id == "table" {
+        v.text("tb_cap", "操作", cap_st)
+        for op in 0u64..6u64 {
+            fmt_choice_button(mut v, "tb_${op}", table_op_label(op), s.tool.table_op == op, light, .ToolTableOp(op))
+        }
+        if s.tool.table_op == 4u64 || s.tool.table_op == 5u64 {
+            v.text("tb_cols_cap", "列号（1 起始），如 1,3-5 或 A,C", cap_st)
+            v.field("tb_cols_f", "1,3-5", s.tool.cols, ui.FieldSpec { h: ui.Sizing.Fixed { pt: 30.0 }, style: field_st, font: .Some(ui.Font.sized(12.0, ui.FACE_USER)) }, { move txt => .ToolSetCols(txt) })
+        }
+        if s.tool.table_op == 5u64 {
+            switch_row(mut v, "tb_desc", "降序", s.tool.desc, light, true, .ToolToggleDesc)
+            switch_row(mut v, "tb_num", "按数值比较", s.tool.numeric, light, true, .ToolToggleNumeric)
+        }
+    } else if id == "image" {
+        v.text("im_cap", "输出格式", cap_st)
+        for f in 0u64..4u64 {
+            fmt_choice_button(mut v, "imf_${f}", image_format_label(f), s.tool.image_format == f, light, .ToolImageFormat(f))
+        }
+        v.text("im_q_cap", "质量（JPEG / WebP，1-100）", cap_st)
+        v.field("im_q_f", "80", "${s.tool.quality}", ui.FieldSpec { h: ui.Sizing.Fixed { pt: 30.0 }, style: field_st, font: .Some(ui.Font.sized(12.0, ui.FACE_USER)) }, { move txt => .ToolSetQuality(txt) })
+        v.text("im_w_cap", "最大宽度（像素，留空不缩放）", cap_st)
+        v.field("im_w_f", "1920", s.tool.max_width, ui.FieldSpec { h: .Fixed { pt: 30.0 }, style: field_st, font: .Some(ui.Font.sized(12.0, ui.FACE_USER)) }, { move txt => .ToolSetMaxWidth(txt) })
+        v.text("im_h_cap", "最大高度（像素，留空不缩放）", cap_st)
+        v.field("im_h_f", "1080", s.tool.max_height, ui.FieldSpec { h: .Fixed { pt: 30.0 }, style: field_st, font: .Some(ui.Font.sized(12.0, ui.FACE_USER)) }, { move txt => .ToolSetMaxHeight(txt) })
+    } else if id == "zip" {
+        v.text("zp_cap", "模式", cap_st)
+        fmt_choice_button(mut v, "zp_0", "打包成 zip", s.tool.zip_mode == 0u64, light, .ToolZipMode(0u64))
+        fmt_choice_button(mut v, "zp_1", "解包 zip", s.tool.zip_mode == 1u64, light, .ToolZipMode(1u64))
+        v.text("zp_hint", if s.tool.zip_mode == 1u64 { "只取输入列表第一项作为待解包的 zip，解到输出目录（未指定时解到压缩包旁的同名目录）。" } else { "把输入列表中的文件与目录（递归）打包；同名条目会被覆盖。" }, hint_st)
+    } else if id == "text" {
+        v.text("tx_cap", "操作", cap_st)
+        for op in 0u64..text_op_count() {
+            fmt_choice_button(mut v, "tx_${op}", text_op_label(op), s.tool.text_op == op, light, .ToolTextOp(op))
+        }
+        v.button_box("tx_paste", "从剪贴板粘贴文本", .Fill, .Hug, wide_st, .ToolPasteText)
+        v.row("tx_row", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+            v.text("tx_state", if s.tool.text.is_empty() { "尚未粘贴文本（也可直接添加 .txt 文件）" } else { "已粘贴 ${s.tool.text.len()} 字节" }, hint_st)
+            v.space()
+            if !s.tool.text.is_empty() { tiny_button(mut v, "tx_clear", "清空", light, true, .ToolClearText) }
+        }
+        v.text("tx_cap2", "或直接输入单行文本", cap_st)
+        v.field("tx_f", "hello world", s.tool.text, ui.FieldSpec { h: ui.Sizing.Fixed { pt: 30.0 }, style: field_st, font: .Some(ui.Font.sized(12.0, ui.FACE_USER)) }, { move txt => .ToolSetInlineText(txt) })
+    } else if id == "hash" {
+        v.text("hs_cap", "算法", cap_st)
+        for a in 0u64..2u64 {
+            fmt_choice_button(mut v, "hs_${a}", hash_algo_label(a), s.tool.hash_algo == a, light, .ToolHashAlgo(a))
+        }
+        v.text("hs_exp_cap", "期望值（留空只计算，填写则比对）", cap_st)
+        v.field("hs_exp_f", "十六进制摘要", s.tool.expect, ui.FieldSpec { h: ui.Sizing.Fixed { pt: 30.0 }, style: field_st, font: .Some(ui.Font.sized(12.0, ui.FACE_USER)) }, { move txt => .ToolSetExpect(txt) })
+    }
+
+    hairline(mut v, "tp_div", light)
+    if id == "pdf-info" || id == "hash" {
+        v.text("tp_readonly", "该工具只读诊断，只输出结果文本，不写文件。", hint_st)
+    } else {
+        v.text("tp_out_cap", "输出位置", cap_st)
+        switch_row(mut v, "tp_same", "与输入同目录", s.same_dir, light, true, .ToggleSameDir)
+        if !s.same_dir {
+            let dir_disp = if s.out_dir.is_empty() { "选择输出目录…" } else { basename_of(s.out_dir) }
+            v.button_box("tp_pick", "目录：${dir_disp}", .Fill, .Hug, wide_st, .PickOutDir)
+        }
+    }
+}
+
+/// 共用工具页骨架：左侧输入列表、中间参数与运行、右侧结果/日志。
+fn draw_tool_page(s: GuiState, mut v: ui.View<GuiMsg>) {
+    let idx = s.tool_idx
+    let spec = tool_at(idx)
+    let lk = gui_look(s.light_theme)
+    let log_ink = if s.light_theme { ui.Color.srgb(50u8, 59u8, 74u8, 1.0) } else { ui.Color.srgb(200u8, 209u8, 224u8, 1.0) }
+
+    let root_st = v.style(ui.Style { bg: .Some(lk.bg), pad: ui.Insets { left: 20.0, top: SAFE_TOP, right: 20.0, bottom: 20.0 }, font: ui.Font.sized(13.0, ui.FACE_USER), color: .Some(lk.text) })
+    let card_st = v.style(ui.Style { bg: .Some(lk.surface), radius: 14.0, corners: .Squircle, border_w: 1.0, border: .Some(lk.border), pad: ui.Insets.all(12.0) })
+    let panel_st = v.style(ui.Style { bg: .Some(lk.surface_hi), radius: 10.0, pad: ui.Insets.all(12.0) })
+    let h1_st = v.style(ui.Style { font: ui.Font.sized(18.0, ui.FACE_USER), color: .Some(lk.text) })
+    let h2_st = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_USER), color: .Some(lk.text) })
+    let small_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_USER), color: .Some(lk.muted) })
+    let cap_st = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_USER), color: .Some(lk.muted) })
+    let log_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_USER), color: .Some(log_ink) })
+    let empty_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_USER), color: .Some(lk.muted), bg: .Some(lk.surface_hi), pad: ui.Insets.all(12.0), radius: 10.0 })
+
+    v.col("tool_root", ui.Box { h: .Fill, gap: 12.0, style: root_st }) { mut v =>
+        v.row("tool_head", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
+            secondary_button(mut v, "tool_back", "← 首页", s.light_theme, !s.running, .BackHome)
+            v.text("tool_title", spec.title, h1_st)
+            accent_chip(mut v, "tool_cat", "工具 · ${spec.category}", s.light_theme)
+            v.space()
+            v.col("theme_wrap", ui.Box { w: .Hug }) { mut v =>
+                theme_toggle(mut v, s.light_theme)
+            }
+        }
+
+        v.row("tool_main", ui.Box { h: .Fill, gap: 12.0 }) { mut v =>
+            v.col("tool_inputs", ui.Box { w: .Fixed { pt: 300.0 }, h: .Fill, gap: 8.0, style: card_st }) { mut v =>
+                v.row("in_head", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                    v.text("in_label", "输入", h2_st)
+                    chip(mut v, "in_count", "${s.items.len()}", s.light_theme)
+                    v.space()
+                    tiny_button(mut v, "in_rm", "移除", s.light_theme, !s.running && !s.items.is_empty(), .RemoveSelected)
+                    tiny_button(mut v, "in_clr", "清空", s.light_theme, !s.running && !s.items.is_empty(), .ClearAll)
+                }
+                v.row("in_btns", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
+                    tiny_button(mut v, "in_add", "＋ 文件", s.light_theme, true, .AddFiles)
+                    tiny_button(mut v, "in_dir", "＋ 文件夹", s.light_theme, true, .AddFolder)
+                    tiny_button(mut v, "in_paste", "剪贴板文件", s.light_theme, true, .PasteFromClipboard)
+                }
+                v.scroll("in_scroll", ui.Box { h: .Fill, gap: 5.0 }) { mut v =>
+                    if s.items.is_empty() {
+                        v.text("in_empty", "${spec.detail}\n\n把 ${spec.input} 文件拖进窗口，或点击上方按钮添加。", empty_st)
+                    }
+                    for i in 0..s.items.len() {
+                        let it = s.items[i]
+                        let sel = i == selected_idx(s)
+                        let row_st = v.style(ui.Style {
+                            bg: .Some(if sel { lk.accent_soft } else { ui.Color.clear() }),
+                            hover_bg: .Some(lk.surface_hi),
+                            radius: 10.0,
+                            pad: ui.Insets.all(8.0),
+                        })
+                        let name_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_USER), color: .Some(if sel { lk.accent } else { lk.text }) })
+                        let tag = if it.is_dir { "DIR" } else { std.text.upper(file_ext_lower(it.path)) }
+                        v.col_ix(i + 60u64, ui.Box { gap: 4.0, style: row_st }) { mut v =>
+                            v.on_click(.SelectItem(i))
+                            v.row("n", ui.Box { align: .Center, gap: 7.0 }) { mut v =>
+                                chip(mut v, "tag", tag, s.light_theme)
+                                v.text_box("nm", basename_of(it.path), .Fill, .Fixed { pt: 20.0 }, name_st)
+                            }
+                        }
+                    }
+                }
+            }
+
+            v.col("tool_opts", ui.Box { h: .Fill, gap: 10.0, style: card_st }) { mut v =>
+                v.scroll("opt_scroll", ui.Box { h: .Fill, gap: 5.0 }) { mut v =>
+                    v.text("opt_cap", "参数", cap_st)
+                    tool_params(mut v, idx, s)
+                }
+                v.row("opt_run", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
+                    v.text("opt_status", tool_status_line(s, idx), small_st)
+                    v.space()
+                    if s.running {
+                        danger_button(mut v, "tool_cancel", "取消", s.light_theme, .Cancel)
+                    } else {
+                        primary_button(mut v, "tool_run", "运行", s.light_theme, tool_can_run(s, idx), .ToolRun)
+                    }
+                }
+            }
+
+            v.col("tool_out", ui.Box { w: .Fixed { pt: 380.0 }, h: .Fill, gap: 8.0, style: card_st }) { mut v =>
+                v.row("out_head", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                    v.text("out_label", "结果 / 日志", h2_st)
+                    v.space()
+                    tiny_button(mut v, "out_rev", "在 Finder 中显示", s.light_theme, true, .RevealOutputs)
+                }
+                v.scroll("out_scroll", ui.Box { h: .Fill, style: panel_st }) { mut v =>
+                    let text = if s.log_text.is_empty() { "运行结果与日志会显示在这里。" } else { s.log_text.clone() }
+                    v.text_box("out_txt", text, .Fill, .Hug, log_st)
+                }
+            }
+        }
+    }
+}

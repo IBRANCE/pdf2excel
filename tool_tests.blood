@@ -1,0 +1,148 @@
+namespace pdf2excel
+
+// 工具箱测试：解析、表格整形、文本变换、哈希，以及表格 / 压缩包 / 哈希 / PDF 的端到端落盘。
+
+test "列号表达式：数字、区间与字母列名" {
+    let cols = parse_column_spec("2,1", 3u64)
+    assert cols.len() == 2u64
+    assert cols[0] == 2u64
+    assert cols[1] == 1u64
+
+    let range = parse_column_spec("1,3-5", 6u64)
+    assert range.len() == 4u64
+    assert range[0] == 1u64
+    assert range[3] == 5u64
+
+    let letters = parse_column_spec("A,C", 3u64)
+    assert letters.len() == 2u64
+    assert letters[0] == 1u64
+    assert letters[1] == 3u64
+
+    // 越界与重复列号被剔除
+    let clamped = parse_column_spec("1,9,1", 3u64)
+    assert clamped.len() == 1u64
+}
+
+test "表格整形：去重 / 转置 / 选列 / 排序" {
+    let rows: Vec<Vec<str>> = [["名", "数"], ["A", "10"], ["B", "2"], ["A", "10"]]
+    let src: Vec<Sheet> = [Sheet { name: "S", rows: rows }]
+
+    let dd = table_dedupe(src.view_of())
+    assert dd[0].rows.len() == 3u64
+    assert dd[0].rows[0][0] == "名"
+
+    let tr = table_transpose(src.view_of())
+    assert tr[0].rows.len() == 2u64
+    assert tr[0].rows[0][3] == "A"
+
+    let picked = table_select_columns(src.view_of(), [2u64, 1u64])
+    assert picked[0].rows[0][0] == "数"
+    assert picked[0].rows[1][0] == "10"
+
+    let asc = table_sort_rows(src.view_of(), 2u64, false, true)
+    assert asc[0].rows[0][0] == "名"
+    assert asc[0].rows[1][1] == "2"
+
+    let desc = table_sort_rows(src.view_of(), 2u64, true, true)
+    assert desc[0].rows[1][1] == "10"
+}
+
+test "文本小工具：Base64 / URL / JSON / 行处理 / 统计" {
+    let b64 = text_transform(0u64, "hello world")?
+    assert b64 == "aGVsbG8gd29ybGQ="
+    let back = text_transform(1u64, b64)?
+    assert back == "hello world"
+
+    let enc = text_transform(2u64, "a b&c/中")?
+    assert enc == "a%20b%26c%2F%E4%B8%AD"
+    let dec = text_transform(3u64, enc)?
+    assert dec == "a b&c/中"
+
+    let compact = json_minify("{\n  \"a\": [1, 2],\n  \"b\": \"x y\"\n}")
+    assert compact == "{\"a\":[1,2],\"b\":\"x y\"}"
+    let pretty = text_transform(4u64, compact)?
+    assert pretty.contains("\n")
+
+    assert text_transform(6u64, "aBc")? == "ABC"
+    assert text_transform(7u64, "aBc")? == "abc"
+    assert text_transform(8u64, "a\nb\na")? == "a\nb"
+    assert text_transform(9u64, "b\na")? == "a\nb"
+
+    let stats = text_stats("ab 中")
+    assert stats.contains("字符数 4")
+    assert stats.contains("单词数 2")
+    assert stats.contains("中日韩字数 1")
+}
+
+test "哈希：CRC32 标准校验值与摘要格式" {
+    assert crc32_ieee(std.bytes.of_str("123456789")) == 0xCBF43926u32
+    assert hex_u32(0u32) == "00000000"
+    assert digest_of(std.bytes.of_str("abc"), 1u64).len() == 8u64
+    assert digest_of(std.bytes.of_str("abc"), 0u64).len() == 64u64
+    assert digest_matches("ABC", " abc ")
+}
+
+test "工具箱注册表：id / 分类 / 输入扩展名" {
+    assert tool_count() == 8u64
+    assert tool_index_by_id("pdf-merge") == 0u64
+    assert tool_at(3u64).id == "table"
+    assert tool_accepts_ext(3u64, "csv")
+    assert !tool_accepts_ext(3u64, "png")
+    assert tool_accepts_ext(7u64, "anything")
+    assert tool_cli_command(5u64, ToolOptions { zip_mode: 1u64, ..ToolOptions.default() }) == "zip-unpack"
+}
+
+test "工具箱端到端：表格 / 压缩包 / 哈希 / PDF 合并拆分体检" {
+    provide { std.sys.Host } {
+        let dir = "/tmp/pdf2excel_tool_tests_e2e"
+        std.sys.Fs.make_dir_all(dir)?
+
+        // 1. 表格：CSV 去重后写成 XLSX
+        std.sys.Fs.write("${dir}/in.csv", std.bytes.of_str("name,qty\nA,1\nA,1\nB,2\n"))?
+        let topts = ToolOptions.default()
+        topts.table_op = 0u64
+        let tres = table_run(["${dir}/in.csv"], "${dir}/out.xlsx", topts)?
+        assert tres.outputs.len() == 1u64
+        let out_bytes = std.sys.Fs.read(tres.outputs[0])?
+        let sheets = read_xlsx_bytes(out_bytes.view_of())?
+        assert sheets[0].rows.len() == 3u64
+
+        // 2. 压缩包：打包后再解开
+        let packed = zip_pack(["${dir}/in.csv"], "${dir}/packed.zip")?
+        assert packed.outputs.len() == 1u64
+        let unpacked = zip_unpack(packed.outputs[0], "${dir}/unpacked")?
+        assert unpacked.outputs.len() == 1u64
+        assert fs_exists("${dir}/unpacked/in.csv")
+
+        // 3. 哈希：CRC32 与期望值一致
+        std.sys.Fs.write("${dir}/abc.txt", std.bytes.of_str("abc"))?
+        let hopts = ToolOptions.default()
+        hopts.hash_algo = 1u64
+        hopts.expect = digest_of(std.bytes.of_str("abc"), 1u64)
+        let hres = hash_run(["${dir}/abc.txt"], hopts)?
+        assert hres.ok
+
+        // 4. PDF：两份各 1 页 → 合并 2 页 → 体检 → 按页拆分
+        let m = DocModel {}
+        model_push_text(mut m, .Heading1, "第一份")
+        model_push_table(mut m, [["a", "b"], ["1", "2"]])
+        let p1 = write_pdf_bytes(m, true)?
+        std.sys.Fs.write("${dir}/p1.pdf", p1)?
+        let m2 = DocModel {}
+        model_push_text(mut m2, .Heading1, "第二份")
+        let p2 = write_pdf_bytes(m2, true)?
+        std.sys.Fs.write("${dir}/p2.pdf", p2)?
+
+        let merged = pdf_merge(["${dir}/p1.pdf", "${dir}/p2.pdf"], "${dir}/merged.pdf")?
+        assert merged.outputs.len() == 1u64
+        let info = pdf_info("${dir}/merged.pdf")?
+        assert info.summary.contains("页数：2")
+        assert info.summary.contains("结构校验：通过")
+
+        let sopts = ToolOptions.default()
+        sopts.split_mode = 1u64
+        let split = pdf_split("${dir}/merged.pdf", "${dir}/split", sopts)?
+        assert split.outputs.len() == 2u64
+        assert fs_exists("${dir}/split/merged_p1.pdf")
+    }
+}

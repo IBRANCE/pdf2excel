@@ -1,0 +1,387 @@
+namespace pdf2excel
+
+// 表格 / 图片 / 压缩包 / 文本 / 哈希五组工具的落盘逻辑。
+// 全部纯 Blood：表格复用 write_xlsx_bytes / write_csv_bytes，压缩包用 zip 包，图片用 image 包。
+
+// ==================== 表格 ====================
+
+fn load_sheets_any(path: str) -> Vec<Sheet> needs { std.sys.Fs } fails { AppError } {
+    let data = std.sys.Fs.read(path) catch { e => fail AppError.Io { path: path.clone(), msg: "无法读取输入表格" } }
+    let ext = file_ext_lower(path)
+    if ext == "xlsx" { return read_xlsx_bytes(data.view_of())? }
+    if ext == "csv" || ext == "tsv" {
+        return [Sheet { name: "Sheet1", rows: parse_csv_bytes(data.view_of()) }]
+    }
+    if ext == "json" { return parse_json_to_sheets(std.text.from_utf8_lossy(data.view_of()))? }
+    fail AppError.Export { msg: "表格工具支持 XLSX / CSV / TSV / JSON，暂不支持 .${ext}" }
+}
+
+fn sheets_config() -> Config {
+    let cfg = Config.default()
+    cfg.numbers = true
+    cfg.header_style = true
+    cfg.auto_width = true
+    cfg.bom = true
+    cfg
+}
+
+fn write_sheets_to(path: str, sheets: [Sheet]) needs { std.sys.Fs } fails { AppError } {
+    ensure_dir_for(path)?
+    let cfg = sheets_config()
+    if file_ext_lower(path) == "csv" {
+        let bytes = write_csv_bytes(sheets, cfg, sheets.len() > 1u64)
+        write_file_or_fail(path, bytes)?
+    } else {
+        let bytes = write_xlsx_bytes(sheets, cfg)?
+        write_file_or_fail(path, bytes)?
+    }
+}
+
+fn sheets_row_total(sheets: [Sheet]) -> u64 {
+    let n: u64 = 0u64
+    for s in sheets { n += s.rows.len() }
+    n
+}
+
+fn first_column_of(spec: str) -> u64 {
+    let cols = parse_column_spec(spec, 4096u64)
+    if cols.is_empty() { return 1u64 }
+    cols[0]
+}
+
+/// 表格工具箱入口：操作由 `opts.table_op` 选择，输出单个工作簿（拆分工作表时输出多文件）。
+pub fn table_run(files: [str], out: str, opts: ToolOptions) -> ToolOutcome needs { std.sys.Fs } fails { AppError } {
+    if files.is_empty() { fail AppError.Usage { msg: "表格工具需要至少一个输入文件（XLSX / CSV / TSV / JSON）" } }
+    let sheets: Vec<Sheet> = Vec.new<Sheet>()
+    for f in files {
+        let part = load_sheets_any(f)?
+        for s in part { sheets.push(s.clone()) }
+    }
+    if sheets.is_empty() { fail AppError.Usage { msg: "输入表格没有内容" } }
+    let op = opts.table_op
+    let stem = stem_of(files[0])
+    let out_base = if out.is_empty() {
+        "${dirname_of(files[0])}/${stem}_${table_op_id(op)}"
+    } else {
+        out.clone()
+    }
+
+    if op == 2u64 {
+        let dir = out_base.clone()
+        std.sys.Fs.make_dir_all(dir) catch { e => fail AppError.Io { path: dir.clone(), msg: "无法创建输出目录" } }
+        let names = unique_sheet_names(sheets.view_of())
+        let outs: Vec<str> = Vec.new<str>()
+        for i in 0..sheets.len() {
+            let one: [Sheet] = [sheets[i].clone()]
+            let target = file_unique_path("${dir}/${stem}_${i + 1u64}_${names[i]}.xlsx")
+            write_sheets_to(target.clone(), one)?
+            outs.push(target)
+        }
+        return ToolOutcome { outputs: outs, summary: "已把 ${sheets.len()} 个工作表拆分为独立文件 → ${dir}" }
+    }
+
+    let result: Vec<Sheet> = if op == 0u64 {
+        table_dedupe(sheets.view_of())
+    } else if op == 1u64 {
+        table_transpose(sheets.view_of())
+    } else if op == 3u64 {
+        merge_sheets_into_one(sheets.view_of())
+    } else if op == 4u64 {
+        let cols = resolve_column_spec(sheets.view_of(), opts.cols)
+        table_select_columns(sheets.view_of(), cols.view_of())
+    } else if op == 5u64 {
+        table_sort_rows(sheets.view_of(), first_column_of(opts.cols), opts.desc, opts.numeric)
+    } else {
+        sheets
+    }
+
+    let ext = file_ext_lower(out_base)
+    let target = if ext == "xlsx" || ext == "csv" {
+        out_base.clone()
+    } else {
+        "${out_base}.xlsx"
+    }
+    let final_out = file_unique_path(target)
+    write_sheets_to(final_out.clone(), result.view_of())?
+    let summary = "${table_op_label(op)}：${result.len()} 个工作表 / ${sheets_row_total(result.view_of())} 行 → ${final_out}"
+    ToolOutcome { outputs: [final_out.clone()], summary: summary }
+}
+
+// ==================== 图片 ====================
+
+fn parse_dim(s: str) -> u64 {
+    let t = std.text.trim(s)
+    if t.is_empty() { return 0u64 }
+    std.num.parse_u64(t) ?? 0u64
+}
+
+/// 等比缩放到限制框内（只缩小不放大）。
+fn fit_size(w: u64, h: u64, max_w: u64, max_h: u64) -> (u64, u64) {
+    if w == 0u64 || h == 0u64 { return (w, h) }
+    let lim_w = if max_w > 0u64 { max_w } else { w }
+    let lim_h = if max_h > 0u64 { max_h } else { h }
+    let sw = lim_w.to_f64() / w.to_f64()
+    let sh = lim_h.to_f64() / h.to_f64()
+    let scale = std.num.min(sw, sh)
+    if scale >= 1.0 { return (w, h) }
+    let nw = std.num.max(1u64, (w.to_f64() * scale + 0.5).to_i64().to_u64())
+    let nh = std.num.max(1u64, (h.to_f64() * scale + 0.5).to_i64().to_u64())
+    (nw, nh)
+}
+
+fn image_format_name(f: image.Format) -> str {
+    match f {
+        .Png => "png",
+        .Jpeg => "jpg",
+        .Gif => "gif",
+        .Webp => "webp",
+        .Bmp => "bmp",
+        .Qoi => "qoi",
+        .Ppm => "ppm",
+    }
+}
+
+fn image_encode(img: image.Image, kind: u64, quality: u64) -> Vec<u8> fails { AppError } {
+    if kind == 2u64 {
+        return image.jpeg_encode(img, quality.to_u32()) catch { e => fail AppError.Export { msg: "JPEG 编码失败" } }
+    }
+    if kind == 3u64 {
+        return image.webp_encode(img) catch { e => fail AppError.Export { msg: "WebP 编码失败" } }
+    }
+    image.png_encode(img) catch { e => fail AppError.Export { msg: "PNG 编码失败" } }
+}
+
+fn image_one(path: str, dir: str, max_w: u64, max_h: u64, kind_in: u64, quality: u64) -> (str, str) needs { std.sys.Fs } fails { AppError } {
+    let data = std.sys.Fs.read(path) catch { e => fail AppError.Io { path: path.clone(), msg: "无法读取图片" } }
+    let hdr = image.inspect(data.view_of(), image.Caps.default()) catch {
+        e => fail AppError.Export { msg: "无法识别的图片格式：${basename_of(path)}" }
+    }
+    let sw = hdr.w.to_u64()
+    let sh = hdr.h.to_u64()
+    let src_ext = image_format_name(hdr.format)
+    let kind = if kind_in == 0u64 {
+        if src_ext == "jpg" { 2u64 } else if src_ext == "webp" { 3u64 } else { 1u64 }
+    } else {
+        kind_in
+    }
+    let (tw, th) = fit_size(sw, sh, max_w, max_h)
+    let img = image.decode(data.view_of(), image.Caps.default()) catch {
+        e => fail AppError.Export { msg: "解码失败：${basename_of(path)}" }
+    }
+    let resized = if tw != sw || th != sh {
+        image.resize(img, tw.to_u32(), th.to_u32()) catch {
+            e => fail AppError.Export { msg: "缩放失败：${basename_of(path)}" }
+        }
+    } else {
+        img
+    }
+    let bytes = image_encode(resized, kind, quality)?
+    let ext = image_format_ext_choice(kind)
+    let target = file_unique_path("${dir}/${stem_of(path)}.${ext}")
+    write_file_or_fail(target.clone(), bytes)?
+    let size_note = if tw != sw || th != sh { "${sw}×${sh} → ${tw}×${th}" } else { "${sw}×${sh}" }
+    let line = "${basename_of(path)}：${size_note}，${src_ext} → ${ext}，${fmt_bytes(data.len())} → ${fmt_bytes(bytes.len())}"
+    (target, line)
+}
+
+fn image_format_ext_choice(kind: u64) -> str {
+    if kind == 2u64 { return "jpg" }
+    if kind == 3u64 { return "webp" }
+    "png"
+}
+
+/// 图片批处理：批量压缩 / 缩放 / 格式互转。
+pub fn image_run(files: [str], out: str, opts: ToolOptions) -> ToolOutcome needs { std.sys.Fs } fails { AppError } {
+    if files.is_empty() { fail AppError.Usage { msg: "图片工具需要至少一个图片文件" } }
+    let max_w = parse_dim(opts.max_width)
+    let max_h = parse_dim(opts.max_height)
+    let quality = std.num.clamp(opts.quality, 1u64, 100u64)
+    let dir = if out.is_empty() { dirname_of(files[0]) } else { out.clone() }
+    std.sys.Fs.make_dir_all(dir) catch { e => fail AppError.Io { path: dir.clone(), msg: "无法创建输出目录" } }
+    let outs: Vec<str> = Vec.new<str>()
+    let log = std.bytes.Bytes.with_capacity(2048)
+    let failed: u64 = 0u64
+    for f in files {
+        match (try image_one(f, dir.clone(), max_w, max_h, opts.image_format, quality)) {
+            .Ok(res) => {
+                let target = res.0
+                let line = res.1
+                outs.push(target)
+                log.push_str("✓ ${line}\n")
+            },
+            .Err(err) => {
+                failed += 1u64
+                log.push_str("✗ ${basename_of(f)}：${app_err_text(err)}\n")
+            },
+        }
+    }
+    if outs.is_empty() { fail AppError.Export { msg: "所有图片都处理失败：\n${log.to_str() catch { _ => "" }}" } }
+    log.push_str("共 ${outs.len()} 张成功，${failed} 张失败 → ${dir}")
+    let summary = log.to_str() catch { _ => "图片批处理完成" }
+    ToolOutcome { outputs: outs, summary: summary }
+}
+
+// ==================== 压缩包 ====================
+
+fn path_is_dir(path: str) -> bool needs { std.sys.Fs } {
+    let st: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.lstat(path)
+    match st { .Ok(s) => s.kind is .Dir, .Err(_) => false }
+}
+
+fn walk_dir(fs_dir: str, zip_prefix: str, skip_path: str, mut acc: Vec<(str, str)>) needs { std.sys.Fs } {
+    let entries = try std.sys.Fs.list(fs_dir)
+    let list = match entries { .Ok(v) => v, .Err(_) => return }
+    for e in list {
+        let full = "${fs_dir}/${e.name}"
+        if !skip_path.is_empty() && full == skip_path { continue }
+        if e.kind is .Dir {
+            walk_dir(full, "${zip_prefix}${e.name}/", skip_path, mut acc)
+        } else {
+            acc.push(("${zip_prefix}${e.name}", full))
+        }
+    }
+}
+
+/// 打包：文件与目录（递归）写入 zip。
+pub fn zip_pack(files: [str], out: str) -> ToolOutcome needs { std.sys.Fs } fails { AppError } {
+    if files.is_empty() { fail AppError.Usage { msg: "打包需要至少一个文件或目录" } }
+    let first = files[0].clone()
+    let out_base = if out.is_empty() {
+        let stem = if path_is_dir(first) { basename_of(first) } else { stem_of(first) }
+        "${dirname_of(first)}/${stem}.zip"
+    } else {
+        out.clone()
+    }
+    let out_named = if file_ext_lower(out_base) == "zip" { out_base.clone() } else { "${out_base}.zip" }
+    let target = file_unique_path(out_named)
+    let pairs: Vec<(str, str)> = Vec.new<(str, str)>()
+    for f in files {
+        if path_is_dir(f) {
+            walk_dir(f, "${basename_of(f)}/", target.clone(), mut pairs)
+        } else if fs_exists(f) {
+            pairs.push((basename_of(f), f.clone()))
+        } else {
+            fail AppError.Io { path: f.clone(), msg: "文件不存在" }
+        }
+    }
+    if pairs.is_empty() { fail AppError.Usage { msg: "没有可打包的文件" } }
+    let archive = zip.Archive.new()
+    let z = archive
+    for p in pairs {
+        let src = p.1
+        let name = p.0
+        let data = std.sys.Fs.read(src) catch { e => fail AppError.Io { path: src.clone(), msg: "无法读取文件" } }
+        z.put(name, data.view_of(), zip.Method.Deflated) catch {
+            e => fail AppError.Export { msg: "写入压缩包失败：${name}" }
+        }
+    }
+    let bytes = z.to_bytes()
+    ensure_dir_for(target)?
+    write_file_or_fail(target.clone(), bytes)?
+    let summary = "已打包 ${pairs.len()} 个文件 → ${target}（${fmt_bytes(bytes.len())}）"
+    ToolOutcome { outputs: [target.clone()], summary: summary }
+}
+
+/// 解包：zip 解压到目标目录（默认取压缩包同名目录）。
+pub fn zip_unpack(file: str, out: str) -> ToolOutcome needs { std.sys.Fs } fails { AppError } {
+    let data = std.sys.Fs.read(file) catch { e => fail AppError.Io { path: file.clone(), msg: "无法读取压缩包" } }
+    let za = zip.Archive.from_bytes(data.view_of()) catch {
+        e => fail AppError.Export { msg: "不是有效的 zip 压缩包：${basename_of(file)}" }
+    }
+    let dir = if out.is_empty() {
+        "${dirname_of(file)}/${stem_of(file)}"
+    } else {
+        out.clone()
+    }
+    std.sys.Fs.make_dir_all(dir) catch { e => fail AppError.Io { path: dir.clone(), msg: "无法创建输出目录" } }
+    let outs: Vec<str> = Vec.new<str>()
+    let skipped: u64 = 0u64
+    for e in zip.Archive.entries(za) {
+        let name = e.path
+        if name.ends_with("/") { continue }
+        if name.contains("..") || name.starts_with("/") {
+            skipped += 1u64
+            continue
+        }
+        let target = "${dir}/${name}"
+        let bytes = za.bytes(name.clone(), zip.Options.default()) catch {
+            err => fail AppError.Export { msg: "解压失败：${name}" }
+        }
+        ensure_dir_for(target)?
+        write_file_or_fail(target.clone(), bytes)?
+        outs.push(target)
+    }
+    let note = if skipped > 0u64 { "，跳过 ${skipped} 个不安全路径" } else { "" }
+    let summary = "已解包 ${outs.len()} 个文件 → ${dir}${note}"
+    ToolOutcome { outputs: outs, summary: summary }
+}
+
+// ==================== 文本 ====================
+
+fn collect_text_input(files: [str], inline_text: str) -> str needs { std.sys.Fs } fails { AppError } {
+    if !inline_text.is_empty() { return inline_text.clone() }
+    if files.is_empty() {
+        fail AppError.Usage { msg: "请粘贴文本，或添加一个文本文件" }
+    }
+    let joined = std.text.with_capacity(1024)
+    for f in files {
+        let t = std.sys.Fs.read_text(f) catch { e => fail AppError.Io { path: f.clone(), msg: "无法读取文本文件" } }
+        if joined.len() > 0u64 { joined.push("\n") }
+        joined.push(t)
+    }
+    joined
+}
+
+/// 文本小工具：单次一个操作，结果写入文本文件并把摘要（含结果前若干字）返回界面。
+pub fn text_run(files: [str], out: str, opts: ToolOptions) -> ToolOutcome needs { std.sys.Fs } fails { AppError } {
+    let input = collect_text_input(files, opts.text)?
+    let result = text_transform(opts.text_op, input)?
+    let op_name = text_op_id(opts.text_op)
+    let target = if out.is_empty() {
+        let dir = if files.is_empty() { "/tmp" } else { dirname_of(files[0]) }
+        file_unique_path("${dir}/text_${op_name}.txt")
+    } else {
+        file_unique_path(out.clone())
+    }
+    write_file_or_fail(target.clone(), std.bytes.of_str(result))?
+    let preview_len = std.num.min(1200u64, result.len)
+    let cut = std.text.floor_char_boundary(result, preview_len)
+    let head = result[0u64..cut].clone()
+    let label = text_op_label(opts.text_op)
+    let summary = "${label}：输入 ${input.len()} 字节 → 结果 ${result.len()} 字节\n${target}\n\n${head}"
+    ToolOutcome { outputs: [target.clone()], summary: summary }
+}
+
+// ==================== 哈希 ====================
+
+/// 文件哈希校验：BLAKE3 / CRC32，可带期望值比对。
+pub fn hash_run(files: [str], opts: ToolOptions) -> ToolOutcome needs { std.sys.Fs } fails { AppError } {
+    if files.is_empty() { fail AppError.Usage { msg: "哈希校验需要至少一个文件" } }
+    let algo = opts.hash_algo
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_str("算法：${hash_algo_label(algo)}\n")
+    let mismatch = false
+    let checked: u64 = 0u64
+    for f in files {
+        let data = std.sys.Fs.read(f) catch { e => fail AppError.Io { path: f.clone(), msg: "无法读取文件" } }
+        let digest = digest_of(data.view_of(), algo)
+        checked += 1u64
+        if opts.expect.is_empty() {
+            out.push_str("${digest}  ${basename_of(f)}  (${fmt_bytes(data.len())})\n")
+        } else if digest_matches(digest, opts.expect) {
+            out.push_str("一致    ${digest}  ${basename_of(f)}\n")
+        } else {
+            mismatch = true
+            out.push_str("不一致  ${digest}  ${basename_of(f)}\n")
+        }
+    }
+    if !opts.expect.is_empty() {
+        if mismatch {
+            out.push_str("\n结论：与期望值 ${opts.expect} 不一致")
+        } else {
+            out.push_str("\n结论：${checked} 个文件全部与期望值一致")
+        }
+    }
+    let summary = out.to_str() catch { _ => "哈希计算完成" }
+    ToolOutcome { outputs: [], summary: summary, ok: !mismatch }
+}

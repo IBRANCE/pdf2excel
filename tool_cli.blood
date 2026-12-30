@@ -1,0 +1,249 @@
+namespace pdf2excel
+
+// 工具箱的 CLI 子命令层：解析参数、分发到各工具实现、把结果写到标准错误（GUI 的 run.log 同源）。
+// 子命令各自接受多个位置参数（合并/打包/批处理天然是文件列表），因此独立于单输入文件的 parse_cli。
+
+pub struct ToolInvocation {
+    pub files: Vec<str>,
+    pub out: str,
+    pub opts: ToolOptions,
+    pub help: bool,
+    pub err: str,
+}
+
+pub fn tool_is_subcommand(name: str) -> bool {
+    match name {
+        "pdf-merge" | "pdf-split" | "pdf-info" | "table" | "image" | "zip-pack" | "zip-unpack" | "text" | "hash" | "tools" => true,
+        _ => false,
+    }
+}
+
+pub fn tool_help_text() -> str {
+    """
+格式转换工具 · 工具箱
+
+用法:
+  pdf2excel tools                                    # 列出全部工具
+  pdf2excel pdf-merge -o out.pdf a.pdf b.pdf         # 合并（按参数顺序）
+  pdf2excel pdf-split in.pdf -o out.pdf --pages 1-3,5
+  pdf2excel pdf-split in.pdf -o outdir --each-page   # 每页一个文件
+  pdf2excel pdf-split in.pdf -o out.pdf --delete-pages --pages 2,4
+  pdf2excel pdf-info in.pdf                          # 页数 / 结构校验 / 表格与词数
+  pdf2excel table --op dedupe|transpose|split|merge|columns|sort -o out.xlsx in.xlsx
+  pdf2excel table --op columns --cols 3,1,2 -o out.xlsx in.xlsx
+  pdf2excel table --op sort --cols 2 --desc --numeric -o out.xlsx in.xlsx
+  pdf2excel image -o outdir --format webp --quality 75 --max-width 1600 a.png b.jpg
+  pdf2excel zip-pack -o out.zip file1 dir1
+  pdf2excel zip-unpack in.zip -o outdir
+  pdf2excel text --op base64-encode --text "hello"
+  pdf2excel text --op json-pretty --text-file data.json -o pretty.json
+  pdf2excel hash --algo blake3 a.bin b.bin
+  pdf2excel hash --algo crc32 --expect 3f2a1b0c a.bin
+
+通用选项:
+  -o, --out <路径>       输出文件或输出目录（省略时写到输入所在目录）
+      --op <名称>        表格 / 文本工具的操作名
+      --pages <范围>     PDF 页码（1 起始），如 1-3,5
+      --each-page        每页拆成一个独立 PDF
+      --delete-pages     删除 --pages 指定的页，其余保留
+      --cols <列>        列号（1 起始），支持 1,3-5 与 A,C
+      --desc             排序降序
+      --numeric          排序按数值比较
+      --format <格式>    图片输出格式：keep / png / jpeg / webp
+      --quality <1-100>  图片质量
+      --max-width <像素> / --max-height <像素>   等比缩放上限
+      --algo <名称>      哈希算法：blake3 / crc32
+      --expect <哈希>    与期望值比对
+      --text <文本>      直接给出文本（文本工具）
+      --text-file <路径> 从文件读取文本（文本工具）
+  -h, --help             显示本帮助
+"""
+}
+
+fn tool_flag_value(args: [str], i: u64, name: str) -> Result<str, str> {
+    if i + 1u64 >= args.len() {
+        return .Err("参数 '${name}' 需要一个值")
+    }
+    .Ok(args[i + 1u64].clone())
+}
+
+fn image_format_from_name(name: str) -> u64 {
+    match std.text.lower(name) {
+        "png" => 1u64,
+        "jpeg" | "jpg" => 2u64,
+        "webp" => 3u64,
+        _ => 0u64,
+    }
+}
+
+pub fn parse_tool_args(cmd: str, args: [str]) -> ToolInvocation {
+    let inv = ToolInvocation { files: Vec.new<str>(), out: "", opts: ToolOptions.default(), help: false, err: "" }
+    let i: u64 = 0u64
+    while i < args.len() {
+        let a = args[i].clone()
+        if a == "-h" || a == "--help" {
+            inv.help = true
+            return inv
+        }
+        if a == "-o" || a == "--out" || a == "--output" {
+            let v = match tool_flag_value(args, i, a) { .Ok(x) => x, .Err(e) => { inv.err = e; return inv } }
+            inv.out = v
+            i += 2u64
+            continue
+        }
+        if a == "--pages" || a == "-p" {
+            let v = match tool_flag_value(args, i, a) { .Ok(x) => x, .Err(e) => { inv.err = e; return inv } }
+            inv.opts.pages = v
+            i += 2u64
+            continue
+        }
+        if a == "--each-page" {
+            inv.opts.split_mode = 1u64
+            i += 1u64
+            continue
+        }
+        if a == "--delete-pages" || a == "--delete" {
+            inv.opts.split_mode = 2u64
+            i += 1u64
+            continue
+        }
+        if a == "--op" {
+            let v = match tool_flag_value(args, i, a) { .Ok(x) => x, .Err(e) => { inv.err = e; return inv } }
+            if cmd == "table" { inv.opts.table_op = table_op_from_id(v) } else { inv.opts.text_op = text_op_from_id(v) }
+            i += 2u64
+            continue
+        }
+        if a == "--cols" || a == "--sort-col" {
+            let v = match tool_flag_value(args, i, a) { .Ok(x) => x, .Err(e) => { inv.err = e; return inv } }
+            inv.opts.cols = v
+            i += 2u64
+            continue
+        }
+        if a == "--desc" {
+            inv.opts.desc = true
+            i += 1u64
+            continue
+        }
+        if a == "--numeric" || a == "--numbers" {
+            inv.opts.numeric = true
+            i += 1u64
+            continue
+        }
+        if a == "--format" {
+            let v = match tool_flag_value(args, i, a) { .Ok(x) => x, .Err(e) => { inv.err = e; return inv } }
+            inv.opts.image_format = image_format_from_name(v)
+            i += 2u64
+            continue
+        }
+        if a == "--quality" {
+            let v = match tool_flag_value(args, i, a) { .Ok(x) => x, .Err(e) => { inv.err = e; return inv } }
+            inv.opts.quality = std.num.parse_u64(v) ?? 80u64
+            i += 2u64
+            continue
+        }
+        if a == "--max-width" {
+            let v = match tool_flag_value(args, i, a) { .Ok(x) => x, .Err(e) => { inv.err = e; return inv } }
+            inv.opts.max_width = v
+            i += 2u64
+            continue
+        }
+        if a == "--max-height" {
+            let v = match tool_flag_value(args, i, a) { .Ok(x) => x, .Err(e) => { inv.err = e; return inv } }
+            inv.opts.max_height = v
+            i += 2u64
+            continue
+        }
+        if a == "--algo" {
+            let v = match tool_flag_value(args, i, a) { .Ok(x) => x, .Err(e) => { inv.err = e; return inv } }
+            inv.opts.hash_algo = if std.text.lower(v) == "crc32" { 1u64 } else { 0u64 }
+            i += 2u64
+            continue
+        }
+        if a == "--expect" {
+            let v = match tool_flag_value(args, i, a) { .Ok(x) => x, .Err(e) => { inv.err = e; return inv } }
+            inv.opts.expect = v
+            i += 2u64
+            continue
+        }
+        if a == "--text" {
+            let v = match tool_flag_value(args, i, a) { .Ok(x) => x, .Err(e) => { inv.err = e; return inv } }
+            inv.opts.text = v
+            i += 2u64
+            continue
+        }
+        if a == "--text-file" {
+            let v = match tool_flag_value(args, i, a) { .Ok(x) => x, .Err(e) => { inv.err = e; return inv } }
+            inv.files.push(v)
+            i += 2u64
+            continue
+        }
+        if a.starts_with("-") && a != "-" {
+            inv.err = "未知工具选项 '${a}'（pdf2excel tools 查看用法）"
+            return inv
+        }
+        inv.files.push(a)
+        i += 1u64
+    }
+    inv
+}
+
+fn default_merge_path(files: [str]) -> str needs { std.sys.Fs } {
+    let dir = if files.is_empty() { "." } else { dirname_of(files[0]) }
+    file_unique_path("${dir}/合并结果_${files.len()}.pdf")
+}
+
+/// 真正执行一个工具子命令。
+pub fn run_tool_command(cmd: str, files: [str], out: str, opts: ToolOptions) -> ToolOutcome needs { std.sys.Fs } fails { AppError } {
+    if cmd == "pdf-merge" {
+        let target = if out.is_empty() { default_merge_path(files) } else { out.clone() }
+        return pdf_merge(files, target)?
+    }
+    if cmd == "pdf-split" {
+        if files.is_empty() { fail AppError.Usage { msg: "PDF 拆分需要一个 PDF 文件" } }
+        return pdf_split(files[0], out, opts)?
+    }
+    if cmd == "pdf-info" {
+        if files.is_empty() { fail AppError.Usage { msg: "PDF 体检需要一个 PDF 文件" } }
+        return pdf_info(files[0])?
+    }
+    if cmd == "table" { return table_run(files, out, opts)? }
+    if cmd == "image" { return image_run(files, out, opts)? }
+    if cmd == "zip-pack" { return zip_pack(files, out)? }
+    if cmd == "zip-unpack" {
+        if files.is_empty() { fail AppError.Usage { msg: "解包需要一个 zip 文件" } }
+        return zip_unpack(files[0], out)?
+    }
+    if cmd == "text" { return text_run(files, out, opts)? }
+    if cmd == "hash" { return hash_run(files, opts)? }
+    fail AppError.Usage { msg: "未知工具子命令 '${cmd}'" }
+}
+
+/// CLI 入口：返回进程退出码（0 成功，1 执行失败/校验不一致，2 参数错误）。
+pub fn main_tool(cmd: str, args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if cmd == "tools" {
+        let _ = std.sys.Stdio.eprintln(tool_help_text())
+        return 0u8
+    }
+    let inv = parse_tool_args(cmd, args)
+    if !inv.err.is_empty() {
+        let _ = std.sys.Stdio.eprintln(inv.err)
+        return 2u8
+    }
+    if inv.help {
+        let _ = std.sys.Stdio.eprintln(tool_help_text())
+        return 0u8
+    }
+    match (try run_tool_command(cmd, inv.files, inv.out, inv.opts)) {
+        .Ok(res) => {
+            let _ = std.sys.Stdio.eprintln(res.summary)
+            for p in res.outputs {
+                let _ = std.sys.Stdio.eprintln("输出：${p}")
+            }
+            if res.ok { 0u8 } else { 1u8 }
+        },
+        .Err(e) => {
+            let _ = std.sys.Stdio.eprintln("工具执行失败：${app_err_text(e)}")
+            1u8
+        },
+    }
+}

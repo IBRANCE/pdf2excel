@@ -1,0 +1,395 @@
+namespace pdf2excel
+
+// 工具箱的纯计算部分：表格整形、文本小工具、哈希。全部不产生副作用，便于单元测试。
+
+// ==================== 表格 ====================
+
+fn cell_at(row: [str], idx: u64) -> str {
+    if idx >= row.len() { return "" }
+    row[idx].clone()
+}
+
+fn max_row_len(s: Sheet) -> u64 {
+    let n: u64 = 0u64
+    for r in s.rows {
+        if r.len() > n { n = r.len() }
+    }
+    n
+}
+
+fn row_key(row: [str]) -> str {
+    std.text.join(row.to_vec(), "\t")
+}
+
+fn flip_order(o: Ordering) -> Ordering {
+    match o {
+        .Less => .Greater,
+        .Greater => .Less,
+        .Equal => .Equal,
+    }
+}
+
+fn cmp_f64_pair(a: f64, b: f64) -> Ordering {
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}
+
+/// 单元格比较：`numeric` 为真时数字优先且按数值比较，否则按文本比较。
+fn compare_cells(a: str, b: str, numeric: bool, desc: bool) -> Ordering {
+    let o: Ordering = if numeric {
+        let na = numeric_value(a)
+        let nb = numeric_value(b)
+        match na {
+            .Some(x) => match nb {
+                .Some(y) => cmp_f64_pair(x, y),
+                .None => .Greater,
+            },
+            .None => match nb {
+                .Some(_) => .Less,
+                .None => std.text.cmp(a, b),
+            },
+        }
+    } else {
+        std.text.cmp(a, b)
+    }
+    if desc { flip_order(o) } else { o }
+}
+
+/// 行去重：保留首行（表头），其余按整行内容去重并保持首次出现顺序。
+pub fn table_dedupe(sheets: [Sheet]) -> Vec<Sheet> {
+    let out: Vec<Sheet> = Vec.new<Sheet>()
+    for src in sheets {
+        let seen: Set<str> = Set.new<str>()
+        let rows: Vec<Vec<str>> = Vec.new<Vec<str>>()
+        for ri in 0..src.rows.len() {
+            let key = row_key(src.rows[ri].view_of())
+            if ri > 0u64 && seen.contains(key) { continue }
+            seen.insert(key)
+            rows.push(src.rows[ri].clone())
+        }
+        out.push(Sheet { name: src.name.clone(), rows: rows })
+    }
+    out
+}
+
+/// 行列转置（每张工作表各自转置）。
+pub fn table_transpose(sheets: [Sheet]) -> Vec<Sheet> {
+    let out: Vec<Sheet> = Vec.new<Sheet>()
+    for src in sheets {
+        let ncols = max_row_len(src)
+        let rows: Vec<Vec<str>> = Vec.new<Vec<str>>()
+        for c in 0..ncols {
+            let row: Vec<str> = Vec.with_capacity(src.rows.len())
+            for r in 0..src.rows.len() {
+                row.push(cell_at(src.rows[r].view_of(), c))
+            }
+            rows.push(row)
+        }
+        out.push(Sheet { name: "${src.name}_转置", rows: rows })
+    }
+    out
+}
+
+/// 选列 / 重排：`cols` 为 1 起的列号序列，输出顺序即参数顺序。
+pub fn table_select_columns(sheets: [Sheet], cols: [u64]) -> Vec<Sheet> {
+    let out: Vec<Sheet> = Vec.new<Sheet>()
+    for src in sheets {
+        let rows: Vec<Vec<str>> = Vec.new<Vec<str>>()
+        for r in 0..src.rows.len() {
+            let row: Vec<str> = Vec.with_capacity(cols.len())
+            for ci in 0..cols.len() {
+                let idx = if cols[ci] > 0u64 { cols[ci] - 1u64 } else { 0u64 }
+                row.push(cell_at(src.rows[r].view_of(), idx))
+            }
+            rows.push(row)
+        }
+        out.push(Sheet { name: src.name.clone(), rows: rows })
+    }
+    out
+}
+
+/// 按列排序：首行保留为表头，其余行按 `col`（1 起）排序。
+pub fn table_sort_rows(sheets: [Sheet], col: u64, desc: bool, numeric: bool) -> Vec<Sheet> {
+    let out: Vec<Sheet> = Vec.new<Sheet>()
+    let cidx = if col > 0u64 { col - 1u64 } else { 0u64 }
+    for src in sheets {
+        let body: Vec<Vec<str>> = Vec.new<Vec<str>>()
+        for ri in 1..src.rows.len() {
+            body.push(src.rows[ri].clone())
+        }
+        body.sort_by { (a: Vec<str>, b: Vec<str>) -> Ordering =>
+            compare_cells(cell_at(a.view_of(), cidx), cell_at(b.view_of(), cidx), numeric, desc)
+        }
+        let rows: Vec<Vec<str>> = Vec.new<Vec<str>>()
+        if src.rows.len() > 0u64 { rows.push(src.rows[0].clone()) }
+        for r in body { rows.push(r.clone()) }
+        out.push(Sheet { name: src.name.clone(), rows: rows })
+    }
+    out
+}
+
+fn column_token_value(token: str) -> u64 {
+    let t = std.text.trim(token)
+    if t.is_empty() { return 0u64 }
+    let first = t.byte(0u64)
+    if first >= 48u8 && first <= 57u8 {
+        return std.num.parse_u64(t) ?? 0u64
+    }
+    let n: u64 = 0u64
+    for c: u32 in t.chars() {
+        if c >= 65u32 && c <= 90u32 {
+            n = n * 26u64 + (c - 64u32).to_u64()
+        } else if c >= 97u32 && c <= 122u32 {
+            n = n * 26u64 + (c - 96u32).to_u64()
+        } else {
+            return 0u64
+        }
+    }
+    n
+}
+
+/// 解析列号表达式：`1,3-5` 或 `A,C:E`（冒号/短横均表示区间），返回 1 起的列号序列。
+pub fn parse_column_spec(spec: str, max_cols: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new<u64>()
+    let text = std.text.trim(spec)
+    if text.is_empty() { return out }
+    let seen: Set<u64> = Set.new<u64>()
+    for token in text.split(",") {
+        let tok = std.text.trim(token)
+        if tok.is_empty() { continue }
+        let sep = if tok.contains("-") { "-" } else if tok.contains(":") { ":" } else { "" }
+        if sep.is_empty() {
+            let v = column_token_value(tok)
+            if v >= 1u64 && v <= max_cols && seen.insert(v) { out.push(v) }
+        } else {
+            let parts = tok.split(sep)
+            if parts.len() != 2u64 { continue }
+            let a = column_token_value(parts[0])
+            let b = column_token_value(parts[1])
+            if a == 0u64 || b == 0u64 { continue }
+            let lo = std.num.min(a, b)
+            let hi = std.num.max(a, b)
+            let v = lo
+            while v <= hi && v <= max_cols {
+                if v >= 1u64 && seen.insert(v) { out.push(v) }
+                v += 1u64
+            }
+        }
+        if out.len() >= 512u64 { break }
+    }
+    out
+}
+
+fn max_sheets_cols(sheets: [Sheet]) -> u64 {
+    let n: u64 = 0u64
+    for s in sheets {
+        let m = max_row_len(s)
+        if m > n { n = m }
+    }
+    n
+}
+
+/// 选列时若用户未给列号，默认保留全部列。
+pub fn resolve_column_spec(sheets: [Sheet], spec: str) -> Vec<u64> {
+    let cols = parse_column_spec(spec, max_sheets_cols(sheets))
+    if !cols.is_empty() { return cols }
+    let out: Vec<u64> = Vec.new<u64>()
+    for i in 0..max_sheets_cols(sheets) { out.push(i + 1u64) }
+    out
+}
+
+// ==================== 文本 ====================
+
+fn is_url_unreserved(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8)
+        || b == 45u8 || b == 95u8 || b == 46u8 || b == 126u8
+}
+
+const HEX_UPPER: str = "0123456789ABCDEF"
+
+fn hex_byte(b: u8) -> str {
+    let hi = (b >> 4u8) & 15u8
+    let lo = b & 15u8
+    "${HEX_UPPER[hi.to_u64()..(hi.to_u64() + 1u64)]}${HEX_UPPER[lo.to_u64()..(lo.to_u64() + 1u64)]}"
+}
+
+/// RFC 3986 percent 编码（保留字母、数字与 `- _ . ~`）。
+pub fn url_encode_text(text: str) -> str {
+    let out = std.text.with_capacity(text.len() * 3u64)
+    for b in std.bytes.of_str(text) {
+        if is_url_unreserved(b) {
+            out.push_byte(b)
+        } else {
+            out.push("%")
+            out.push(hex_byte(b))
+        }
+    }
+    out
+}
+
+pub fn url_decode_text(text: str) -> str {
+    let out = std.text.with_capacity(text.len())
+    std.enc.push_percent_decode_lossy(mut out, text)
+    out
+}
+
+fn is_json_space(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+/// 去掉字符串字面量以外的所有空白，得到压缩 JSON。
+pub fn json_minify(text: str) -> str {
+    let out = std.text.with_capacity(text.len())
+    let in_str = false
+    let escaped = false
+    for b in std.bytes.of_str(text) {
+        if in_str {
+            out.push_byte(b)
+            if escaped {
+                escaped = false
+            } else if b == 92u8 {
+                escaped = true
+            } else if b == 34u8 {
+                in_str = false
+            }
+            continue
+        }
+        if b == 34u8 {
+            in_str = true
+            out.push_byte(b)
+            continue
+        }
+        if is_json_space(b) { continue }
+        out.push_byte(b)
+    }
+    out
+}
+
+fn text_line_dedupe(text: str) -> str {
+    let seen: Set<str> = Set.new<str>()
+    let kept: Vec<str> = Vec.new<str>()
+    for ln in text.split("\n") {
+        if !seen.insert(ln.clone()) { continue }
+        kept.push(ln.clone())
+    }
+    std.text.join(kept, "\n")
+}
+
+fn text_line_sort(text: str) -> str {
+    let lines: Vec<str> = Vec.new<str>()
+    for ln in text.split("\n") { lines.push(ln.clone()) }
+    lines.sort_by { (a: str, b: str) -> Ordering => std.text.cmp(a, b) }
+    std.text.join(lines, "\n")
+}
+
+fn is_cjk(c: u32) -> bool {
+    (c >= 0x3400u32 && c <= 0x4DBFu32) || (c >= 0x4E00u32 && c <= 0x9FFFu32) || (c >= 0xF900u32 && c <= 0xFAFFu32)
+}
+
+fn is_space_scalar(c: u32) -> bool {
+    c == 32u32 || c == 9u32 || c == 10u32 || c == 13u32 || c == 0x3000u32 || c == 0x85u32
+}
+
+pub fn text_stats(text: str) -> str {
+    let chars: u64 = 0u64
+    let non_space: u64 = 0u64
+    let cjk: u64 = 0u64
+    let words: u64 = 0u64
+    let in_word = false
+    for c: u32 in text.chars() {
+        chars += 1u64
+        if is_space_scalar(c) {
+            in_word = false
+            continue
+        }
+        non_space += 1u64
+        if is_cjk(c) { cjk += 1u64 }
+        if !in_word {
+            words += 1u64
+            in_word = true
+        }
+    }
+    let lines = if text.is_empty() { 0u64 } else { text.split("\n").len() }
+    "字符数 ${chars}（非空白 ${non_space}）\n行数 ${lines}\n单词数 ${words}\n中日韩字数 ${cjk}\nUTF-8 字节数 ${text.len()}"
+}
+
+fn strip_whitespace(text: str) -> str {
+    let out = std.text.with_capacity(text.len())
+    for c: u32 in text.chars() {
+        if is_space_scalar(c) { continue }
+        std.text.push_scalar(mut out, c)
+    }
+    out
+}
+
+/// 文本小工具统一入口：返回处理后的文本（统计类返回摘要文本）。
+pub fn text_transform(op: u64, input: str) -> str fails { AppError } {
+    if op == 0u64 {
+        let bs = std.bytes.of_str(input)
+        return std.enc.base64_str(bs.view_of(), std.enc.Base64.Standard)
+    }
+    if op == 1u64 {
+        let clean = strip_whitespace(input)
+        let bs = std.bytes.of_str(clean)
+        let decoded = std.enc.base64_decode_vec(bs.view_of(), std.enc.Base64.Standard) catch {
+            e => fail AppError.Export { msg: "Base64 解码失败：内容不是合法的 Base64" }
+        }
+        return std.text.from_utf8_lossy(decoded.view_of())
+    }
+    if op == 2u64 { return url_encode_text(input) }
+    if op == 3u64 { return url_decode_text(input) }
+    if op == 4u64 {
+        let pretty = std.json.format_pretty(input) catch {
+            e => fail AppError.Export { msg: "JSON 美化失败：${std.json.Bad.format(e)}" }
+        }
+        return pretty
+    }
+    if op == 5u64 { return json_minify(input) }
+    if op == 6u64 { return std.text.upper(input) }
+    if op == 7u64 { return std.text.lower(input) }
+    if op == 8u64 { return text_line_dedupe(input) }
+    if op == 9u64 { return text_line_sort(input) }
+    if op == 10u64 { return text_stats(input) }
+    input.clone()
+}
+
+// ==================== 哈希 ====================
+
+/// 标准 CRC32（IEEE 802.3，多项式 0xEDB88320）。
+pub fn crc32_ieee(data: [u8]) -> u32 {
+    let crc: u32 = 0xFFFF_FFFFu32
+    for b in data {
+        crc = crc ^ b.to_u32()
+        for _ in 0u64..8u64 {
+            if (crc & 1u32) != 0u32 {
+                crc = (crc >> 1u32) ^ 0xEDB8_8320u32
+            } else {
+                crc = crc >> 1u32
+            }
+        }
+    }
+    crc ^ 0xFFFF_FFFFu32
+}
+
+pub fn hex_u32(v: u32) -> str {
+    let out = std.text.with_capacity(8)
+    let shift = 28u32
+    loop {
+        let nib = (v >> shift) & 15u32
+        std.text.push_scalar(mut out, HEX_UPPER[nib.to_u64()..(nib.to_u64() + 1u64)].byte(0u64).to_u32())
+        if shift == 0u32 { break }
+        shift -= 4u32
+    }
+    out
+}
+
+/// 计算哈希：0 = BLAKE3（64 位十六进制），1 = CRC32（8 位十六进制）。
+pub fn digest_of(data: [u8], algo: u64) -> str {
+    if algo == 1u64 { return hex_u32(crc32_ieee(data)) }
+    std.enc.hex_32(std.hash.blake3(data))
+}
+
+pub fn digest_matches(actual: str, expected: str) -> bool {
+    let a = std.text.lower(std.text.trim(actual))
+    let b = std.text.lower(std.text.trim(expected))
+    a == b
+}

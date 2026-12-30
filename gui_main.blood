@@ -36,11 +36,13 @@ fn self_executable_path() -> str needs { GuiSys } {
 enum GuiPage {
     Home
     Work
+    Tool(u64)
 }
 
 @derive(Eq)
 enum GuiMsg {
     ChooseMode(u64)
+    ChooseTool(u64)
     OpenWorkbench
     BackHome
     AddFiles
@@ -66,6 +68,24 @@ enum GuiMsg {
     Start
     Cancel
     PollTick
+    ToolSplitMode(u64)
+    ToolTableOp(u64)
+    ToolImageFormat(u64)
+    ToolZipMode(u64)
+    ToolTextOp(u64)
+    ToolHashAlgo(u64)
+    ToolSetPages(str)
+    ToolSetCols(str)
+    ToolSetQuality(str)
+    ToolSetMaxWidth(str)
+    ToolSetMaxHeight(str)
+    ToolSetExpect(str)
+    ToolSetInlineText(str)
+    ToolPasteText
+    ToolClearText
+    ToolToggleDesc
+    ToolToggleNumeric
+    ToolRun
 }
 
 struct GuiItem {
@@ -81,6 +101,10 @@ struct GuiState {
     items: Vec<GuiItem> = []
     selected: u64 = 0u64
     target_idx: u64 = 0u64
+    /// 当前工具页在 ToolSpec 注册表中的下标
+    tool_idx: u64 = 0u64
+    /// 工具参数按工具分组存放，不再往 GuiState 堆扁平字段
+    tool: ToolOptions = ToolOptions.default()
     mode_idx: u64 = 0u64
     pages: str = ""
     one_sheet: bool = true
@@ -178,12 +202,14 @@ fn append_gui_log(mut s: GuiState, line: str) {
 }
 
 fn add_paths(mut s: GuiState, paths: [str]) needs { std.sys.Fs } {
+    let tool_page = s.page is .Tool(_)
     for p in paths {
         let trimmed = trim_text(p)
         if trimmed.is_empty() || !fs_exists(trimmed) { continue }
-        // Directory or supported document file
-        let ext_ok = is_supported_input(trimmed)
-        let is_dir = !ext_ok
+        let st: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.lstat(trimmed)
+        let is_dir = match st { .Ok(v) => v.kind is .Dir, .Err(_) => false }
+        // 转换页只接受支持的文档格式；工具页按工具自己的扩展名放行
+        if !is_dir && !tool_page && !is_supported_input(trimmed) { continue }
         let dup = false
         for ex in s.items { if ex.path == trimmed { dup = true } }
         if dup { continue }
@@ -199,6 +225,12 @@ fn selected_idx(s: GuiState) -> u64 {
 }
 
 fn refresh_preview(mut s: GuiState) needs { std.sys.Fs } {
+    // 工具页没有文档模型，预览面板不参与渲染（工具页自带结果/日志面板）
+    if s.page is .Tool(idx) {
+        let _ = idx
+        s.preview_path = ""
+        return
+    }
     if s.items.is_empty() {
         s.preview_path = ""
         s.preview_note = "内容预览（纯 Blood 解析）"
@@ -369,6 +401,19 @@ fn poll_running_job(mut s: GuiState, mut cmds: ui.Cmds<GuiMsg>) needs { std.sys.
 
 fn pick_files_dialog(title: str, prompt: str, dirs: bool) -> Option<Vec<str>> needs { ui.desktop.Host } {
     let exts: Vec<str> = if dirs { [] } else { ["pdf", "docx", "xlsx", "csv", "tsv", "json", "md", "markdown", "txt"] }
+    run_open_files(title, prompt, dirs, move exts)
+}
+
+/// 工具页专用的文件选择：允许该工具自己的扩展名（图片、压缩包等）。
+fn pick_files_for_tool(title: str, prompt: str, exts_csv: str) -> Option<Vec<str>> needs { ui.desktop.Host } {
+    let exts: Vec<str> = Vec.new<str>()
+    if !exts_csv.is_empty() {
+        for token in exts_csv.split(",") { exts.push(std.text.trim(token).clone()) }
+    }
+    run_open_files(title, prompt, false, move exts)
+}
+
+fn run_open_files(title: str, prompt: str, dirs: bool, move exts: Vec<str>) -> Option<Vec<str>> needs { ui.desktop.Host } {
     let r: Result<Option<Vec<str>>, ui.desktop.Error> = try ui.desktop.open_files(ui.desktop.OpenFileOptions {
         title: .Some(title.clone()),
         prompt: .Some(prompt.clone()),
@@ -390,6 +435,12 @@ fn on_gui(mut s: GuiState, move msg: GuiMsg, mut cmds: ui.Cmds<GuiMsg>) needs { 
             refresh_preview(mut s)
             append_gui_log(mut s, "[转换方式] ${mode.title} → 目标格式 ${target_label_by_index(s.target_idx)}")
         },
+        GuiMsg.ChooseTool(idx) => {
+            s.tool_idx = idx
+            s.page = .Tool(idx)
+            s.preview_path = ""
+            s.log_text = "${tool_at(idx).title}：${tool_at(idx).detail}"
+        },
         GuiMsg.OpenWorkbench => {
             s.page = .Work
             s.preview_path = ""
@@ -399,7 +450,12 @@ fn on_gui(mut s: GuiState, move msg: GuiMsg, mut cmds: ui.Cmds<GuiMsg>) needs { 
             if !s.running { s.page = .Home }
         },
         GuiMsg.AddFiles => {
-            let picked = pick_files_dialog("选择要转换的文件（支持 PDF / Word / Excel / CSV / JSON / MD / TXT）", "添加", false)
+            let picked = if s.page is .Tool(ti) {
+                let spec = tool_at(ti)
+                pick_files_for_tool("选择要处理的 ${spec.input} 文件", "添加", spec.exts)
+            } else {
+                pick_files_dialog("选择要转换的文件（支持 PDF / Word / Excel / CSV / JSON / MD / TXT）", "添加", false)
+            }
             match picked {
                 .Some(ps) => {
                     add_paths(mut s, ps.view_of())
@@ -521,7 +577,43 @@ fn on_gui(mut s: GuiState, move msg: GuiMsg, mut cmds: ui.Cmds<GuiMsg>) needs { 
             }
         },
         GuiMsg.PollTick => {
-            if s.running { poll_running_job(mut s, mut cmds) }
+            if s.running {
+                if s.page is .Tool(_) { poll_tool_job(mut s, mut cmds) } else { poll_running_job(mut s, mut cmds) }
+            }
+        },
+        GuiMsg.ToolSplitMode(v) => { s.tool.split_mode = v },
+        GuiMsg.ToolTableOp(v) => { s.tool.table_op = v },
+        GuiMsg.ToolImageFormat(v) => { s.tool.image_format = v },
+        GuiMsg.ToolZipMode(v) => { s.tool.zip_mode = v },
+        GuiMsg.ToolTextOp(v) => { s.tool.text_op = v },
+        GuiMsg.ToolHashAlgo(v) => { s.tool.hash_algo = v },
+        GuiMsg.ToolSetPages(t) => { s.tool.pages = move t },
+        GuiMsg.ToolSetCols(t) => { s.tool.cols = move t },
+        GuiMsg.ToolSetQuality(t) => {
+            s.tool.quality = std.num.clamp(std.num.parse_u64(trim_text(t)) ?? 80u64, 1u64, 100u64)
+        },
+        GuiMsg.ToolSetMaxWidth(t) => { s.tool.max_width = move t },
+        GuiMsg.ToolSetMaxHeight(t) => { s.tool.max_height = move t },
+        GuiMsg.ToolSetExpect(t) => { s.tool.expect = move t },
+        GuiMsg.ToolSetInlineText(t) => { s.tool.text = move t },
+        GuiMsg.ToolPasteText => {
+            let txt = paste_clipboard_text(s.work_dir)
+            if txt.is_empty() {
+                s.log_text = "剪贴板中没有文本。可先复制一段文本，或直接添加 .txt 文件。"
+            } else {
+                s.tool.text = txt
+                let cut = std.text.floor_char_boundary(s.tool.text, std.num.min(600u64, s.tool.text.len))
+                s.log_text = "已从剪贴板粘贴 ${s.tool.text.len()} 字节：\n\n${s.tool.text[0u64..cut]}"
+            }
+        },
+        GuiMsg.ToolClearText => {
+            s.tool.text = ""
+            s.log_text = "已清空粘贴文本。"
+        },
+        GuiMsg.ToolToggleDesc => { s.tool.desc = !s.tool.desc },
+        GuiMsg.ToolToggleNumeric => { s.tool.numeric = !s.tool.numeric },
+        GuiMsg.ToolRun => {
+            if !s.running { run_tool_now(mut s, mut cmds) }
         },
     }
 }
@@ -654,19 +746,32 @@ fn draw_home(s: GuiState, mut v: ui.View<GuiMsg>) {
             }
         }
 
-        v.row("home_sec", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
-            v.text("sec_label", "常用转换方式", sec_st)
-            v.space()
-            v.text("sec_hint", "点击任意卡片即可开始", muted_st)
-        }
-
-        v.scroll("home_modes", ui.Box { h: .Fill, gap: 12.0 }) { mut v =>
+        v.scroll("home_scroll", ui.Box { h: .Fill, gap: 12.0 }) { mut v =>
+            v.row("home_sec", ui.Box { h: .Fixed { pt: 20.0 }, align: .Center, gap: 10.0 }) { mut v =>
+                v.text("sec_label", "转换方式", sec_st)
+                v.space()
+                v.text("sec_hint", "点击任意卡片即可开始", muted_st)
+            }
             let n = conversion_mode_count()
             for r in 0..((n + 1u64) / 2u64) {
-                v.row_ix(r, ui.Box { gap: 12.0 }) { mut v =>
+                v.row_ix(r, ui.Box { h: .Fixed { pt: 92.0 }, gap: 12.0 }) { mut v =>
                     let a = r * 2u64
                     mode_card(mut v, a, s.light_theme)
                     if a + 1u64 < n { mode_card(mut v, a + 1u64, s.light_theme) } else { v.rect("gap_fill", ui.Box { w: .Fill }) }
+                }
+            }
+
+            v.row("tool_sec", ui.Box { h: .Fixed { pt: 20.0 }, align: .Center, gap: 10.0 }) { mut v =>
+                v.text("tool_sec_label", "工具箱", sec_st)
+                v.space()
+                v.text("tool_sec_hint", "合并 / 拆分 / 体检 / 表格 / 图片 / 压缩包 / 文本 / 哈希", muted_st)
+            }
+            let tn = tool_count()
+            for r in 0..((tn + 1u64) / 2u64) {
+                v.row_ix(r + 100u64, ui.Box { h: .Fixed { pt: 88.0 }, gap: 12.0 }) { mut v =>
+                    let a = r * 2u64
+                    tool_card(mut v, a, s.light_theme)
+                    if a + 1u64 < tn { tool_card(mut v, a + 1u64, s.light_theme) } else { v.rect("gap_fill_t", ui.Box { w: .Fill }) }
                 }
             }
         }
@@ -710,7 +815,13 @@ fn mode_card(mut v: ui.View<GuiMsg>, idx: u64, light: bool) {
 }
 
 fn draw_gui(s: GuiState, mut v: ui.View<GuiMsg>) {
-    if s.page is .Home { draw_home(s, mut v) } else { draw_work(s, mut v) }
+    if s.page is .Home {
+        draw_home(s, mut v)
+    } else if s.page is .Tool(_) {
+        draw_tool_page(s, mut v)
+    } else {
+        draw_work(s, mut v)
+    }
 }
 
 fn draw_work(s: GuiState, mut v: ui.View<GuiMsg>) {
